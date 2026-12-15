@@ -104,3 +104,29 @@ python3 -m unittest discover -s tests -v
 ## License
 
 MIT
+
+### Reboot recovery and watchdog
+
+On a host where the systemd user manager runs at boot (linger enabled),
+install and enable the supplied healthcheck timer. It runs once after boot
+and every three minutes. The zero-model watchdog reconciles **before**
+considering alert suppression, checks `octopus.service` and its MainPID,
+and bounds the CLI readiness probe to 15s. Full doctor/package checks are
+reserved for change gates and doctor runs after rollback. Run
+`octopus-guard reconcile` manually for immediate recovery or use
+`octopus-guard alert-self-test` for a no-network routing/metadata check.
+Expired rollbacks log `rollback_applied` independently of
+`post_rollback_healthy`. A scoped begin captures only its selected files;
+an exact named run path is an explicit opt-in to restoring that run.
+
+### Versioned binary bundles
+
+Use `binary-snapshot TAG --root ROOT --include RELPATH ...` with explicit
+distribution and installed executable paths. Whole included directories
+are recursive and must not overlap the bundle directory. The command
+checks file identity and SHA-256 again before publishing. `verify-bundle TAG`
+checks inventory, SHA-256 and modes; `binary-stage TAG --destination NEWDIR`
+creates a verified offline generation without modifying or restarting
+the installation. Activation is an explicit deployment step: stop consumers
+and use the host's supported installation/switch procedure, then check
+readiness. A bundle is not a declarative transaction or a ledger backup.

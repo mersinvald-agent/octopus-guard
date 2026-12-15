@@ -75,6 +75,17 @@ def load_telegram_token(home: Path, env_file_override: Path | None = None) -> st
     return None
 
 
+def telegram_self_test(home: Path) -> dict[str, Any]:
+    """Check routing and credential-file metadata only. No secret reads or HTTP."""
+    override = os.environ.get("OCTOPUS_GUARD_TELEGRAM_ENV")
+    path = Path(override) if override else home / "interfaces/world_telegram/environment.json"
+    chat, topic = _resolve_chat_id(), _resolve_thread_id()
+    credential_readable = path.is_file() and os.access(path, os.R_OK)
+    return {"ok": credential_readable and chat is not None and topic is not None,
+            "chat_id": chat, "topic_id": topic, "credential_file_readable": credential_readable,
+            "network_used": False}
+
+
 def send_telegram_alert(
     home: Path,
     message: str,

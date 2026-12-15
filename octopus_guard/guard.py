@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import math
 import os
 import socket
 from datetime import timedelta
@@ -12,6 +13,7 @@ from typing import Any, Callable, Iterator
 
 from .config import (
     DEFAULT_ALERT_COOLDOWN_SECONDS,
+    OCTOPUS_SERVICE_UNIT,
     DEFAULT_HEALTHCHECK_FAIL_THRESHOLD,
     DEFAULT_MAX_SNAPSHOTS,
     DEFAULT_RESTART_WAIT_SECONDS,
@@ -192,6 +194,8 @@ class OctopusGuard:
             raise GuardError(f"Octopus home directory not found: {target_home}")
 
         with self._locked():
+            if any(self.active_dir.glob("*.json")):
+                raise GuardError("Another transaction is active; run reconcile or finish it first")
             now = utc_now()
             tx_id = generate_tx_id(now)
             while (self.snapshots_dir / tx_id).exists() or self._active_tx_path(tx_id).exists():
@@ -206,8 +210,10 @@ class OctopusGuard:
                 tx_id=tx_id,
                 reason=reason,
                 kind="snapshot",
+                scopes=scopes,
             )
 
+            now = utc_now()
             created_at = iso_utc(now)
             deadline_at = iso_utc(now + timedelta(seconds=int(ttl)))
             timer_unit = f"octopus-guard-rollback-{tx_id}.timer"
@@ -222,6 +228,8 @@ class OctopusGuard:
                 "deadline_at": deadline_at,
                 "timer_unit": timer_unit,
                 "timer_armed": False,
+                "timer_disabled": bool(no_timer),
+                "octopus_bin": self.octopus_bin,
                 "home": str(target_home),
                 "snapshot_dir": str(snapshot_dir),
                 "no_restart": bool(no_restart),
@@ -231,24 +239,9 @@ class OctopusGuard:
             active_path = self._active_tx_path(tx_id)
             atomic_write_json(active_path, tx_record, mode=0o600)
 
-            timer_info: dict[str, Any] | None = None
             if not no_timer:
                 try:
-                    # Pass OCTOPUS_BIN if explicitly overridden so timers use the same binary.
-                    octo_override = os.environ.get("OCTOPUS_BIN")
-                    if self.octopus_bin and self.octopus_bin != resolve_octopus_bin(None):
-                        octo_override = self.octopus_bin
-                    timer_info = self._arm_timer(
-                        tx_id=tx_id,
-                        ttl=int(ttl),
-                        guard_bin=self.guard_bin,
-                        state_dir=self.state_dir,
-                        no_restart=no_restart,
-                        no_alert=no_alert,
-                        octopus_bin=octo_override,
-                    )
-                    tx_record["timer_armed"] = True
-                    tx_record["timer_unit"] = timer_info.get("timer_unit", timer_unit)
+                    self._ensure_timer(tx_record, int(ttl))
                     atomic_write_json(active_path, tx_record, mode=0o600)
                 except Exception as exc:
                     active_path.unlink(missing_ok=True)
@@ -293,6 +286,80 @@ class OctopusGuard:
                 "snapshot_stats": manifest.get("stats", {}),
                 "rotated_snapshots": rotated,
             }
+
+    def _ensure_timer(self, tx: dict[str, Any], ttl: int) -> None:
+        info = self._arm_timer(
+            tx_id=tx["tx_id"], ttl=ttl, guard_bin=self.guard_bin,
+            state_dir=self.state_dir, no_restart=bool(tx.get("no_restart")),
+            no_alert=bool(tx.get("no_alert")),
+            octopus_bin=tx.get("octopus_bin") or self.octopus_bin,
+        )
+        unit = info.get("timer_unit", tx["timer_unit"])
+        if not self._timer_waiting(self._unit_status(unit)):
+            raise GuardError(f"{unit} did not enter active/waiting state")
+        tx.update(timer_armed=True, timer_unit=unit)
+
+    @staticmethod
+    def _timer_waiting(status: dict[str, Any]) -> bool:
+        return bool(status.get("active")) and status.get("sub_state") == "waiting"
+
+    @staticmethod
+    def _deadline(tx: dict[str, Any]):
+        return parse_iso_utc(tx.get("deadline_at") or tx.get("expires_at"))
+
+    def reconcile(self, no_alert: bool = False) -> dict[str, Any]:
+        """Repair lost timers and recover expired transactions out of band."""
+        with self._locked():
+            results = []
+            suppressible = []
+            for path in sorted(self.active_dir.glob("*.json")):
+                try:
+                    tx = read_json(path)
+                    tx_id = tx["tx_id"]
+                    if path != self._active_tx_path(tx_id):
+                        raise GuardError("transaction ID does not match active record")
+                    if self._completed_tx_path(tx_id).is_file():
+                        path.unlink()
+                        result = {"ok": True, "action": "cleared_completed"}
+                    else:
+                        deadline = self._deadline(tx)
+                        if deadline is None:
+                            raise GuardError("invalid transaction deadline")
+                        remaining = (deadline - utc_now()).total_seconds()
+                        if remaining <= 0:
+                            rb = self._rollback_unlocked(tx_id, reason="reconcile_expired", no_alert=no_alert)
+                            result = {
+                                "ok": rb.get("rollback_applied", False) and rb.get("post_rollback_healthy", False),
+                                "action": "rollback",
+                                "rollback_applied": rb.get("rollback_applied", False),
+                                "post_rollback_healthy": rb.get("post_rollback_healthy"),
+                            }
+                        elif tx.get("timer_disabled"):
+                            result = {"ok": True, "action": "timer_disabled"}
+                        else:
+                            unit = tx["timer_unit"]
+                            status = self._unit_status(unit)
+                            if self._timer_waiting(status):
+                                result = {"ok": True, "action": "timer_waiting"}
+                            elif status.get("sub_state") == "running":
+                                # Already dispatched. The service needs guard.lock to finish.
+                                result = {"ok": True, "action": "timer_dispatched"}
+                            else:
+                                if status.get("load_state") == "loaded":
+                                    self._disarm_timer(unit)
+                                remaining = (deadline - utc_now()).total_seconds()
+                                self._ensure_timer(tx, max(1, math.ceil(remaining)))
+                                atomic_write_json(path, tx, mode=0o600)
+                                result = {"ok": True, "action": "timer_rearmed", "severity": "warning"}
+                        if result["ok"] and result["action"] != "rollback" and deadline > utc_now():
+                            suppressible.append(tx_id)
+                except Exception as exc:
+                    result = {"ok": False, "action": "reconcile_failed", "error_type": type(exc).__name__}
+                result["tx_id"] = path.stem
+                results.append(result)
+                if result["action"] not in ("timer_waiting", "timer_disabled", "timer_dispatched"):
+                    self._log_history("reconcile", result)
+            return {"ok": all(r["ok"] for r in results), "transactions": results, "suppressible": suppressible}
 
     # ------------------------------------------------------------------
     # verify
@@ -398,6 +465,9 @@ class OctopusGuard:
                     "verify": verify_report,
                 }
 
+            deadline = self._deadline(tx)
+            if deadline is None or deadline <= utc_now():
+                return {"ok": False, "tx_id": tx_id, "status": "expired", "error": "run reconcile"}
             # Gates are green! Transition state durably BEFORE disarming timer (under guard.lock).
             committed_at = iso_utc()
             completed_record = {
@@ -419,6 +489,7 @@ class OctopusGuard:
                 "home": str(target_home),
                 "snapshot_dir": tx["snapshot_dir"],
                 "reason": tx.get("reason", ""),
+                "scopes": tx.get("scopes", []),
                 "created_at": tx.get("created_at"),
                 "committed_at": committed_at,
             }
@@ -512,6 +583,7 @@ class OctopusGuard:
                 "home": manifest.get("home", str(default_octopus_home())),
                 "snapshot_dir": str(snap_dir),
                 "status": "snapshot_only",
+                "scopes": manifest.get("scopes", []),
             }
             return tx_id, meta, snap_dir, False, None
 
@@ -531,6 +603,10 @@ class OctopusGuard:
         tx_id, meta, snapshot_dir, is_active, err = self._resolve_rollback_target(tx_id_or_latest)
         if err or tx_id is None or meta is None or snapshot_dir is None:
             return {"ok": False, "error": err or "rollback target unavailable"}
+
+        if reason == "ttl_expired" and not is_active:
+            return {"ok": True, "noop": True, "tx_id": tx_id,
+                    "status": "already_committed" if meta.get("status") == "committed" else "not_active"}
 
         # Idempotent guard: if an explicit tx_id is already committed or rolled back,
         # exit 0 quietly (prevents timer vs commit race).
@@ -572,7 +648,10 @@ class OctopusGuard:
         # 1. Disarm timer if active.
         disarm_info: dict[str, Any] | None = None
         if meta.get("timer_armed") and meta.get("timer_unit"):
-            disarm_info = self._disarm_timer(meta["timer_unit"])
+            try:
+                disarm_info = self._disarm_timer(meta["timer_unit"])
+            except Exception as exc:
+                disarm_info = {"disarmed": False, "error_type": type(exc).__name__}
 
         # 2. Capture broken declarative state for postmortem under failed/<tx_id>/.
         failed_backup_dir = self.failed_dir / tx_id
@@ -590,6 +669,7 @@ class OctopusGuard:
                 tx_id=tx_id,
                 reason=f"pre_rollback:{reason}",
                 kind="failed_postmortem",
+                scopes=scopes,
             )
             failed_stats = failed_manifest.get("stats")
         except Exception as exc:
@@ -613,7 +693,15 @@ class OctopusGuard:
                 "reason": reason,
                 "error": f"restore failed: {exc}",
                 "failed_backup_dir": str(failed_backup_dir),
+                "rollback_applied": False,
+                "post_rollback_healthy": None,
             }
+
+        def checked(fn, *args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                return {"ok": False, "error": type(exc).__name__}
 
         # 4. Restart octopus.service if needed and allowed.
         restart_info: dict[str, Any] = {"restarted": False, "skipped": None}
@@ -623,13 +711,13 @@ class OctopusGuard:
         elif not is_default_home:
             restart_info["skipped"] = "non_default_home"
         else:
-            pre_status = self._status(target_home, octopus_bin=self.octopus_bin)
+            pre_status = checked(self._status, target_home, octopus_bin=self.octopus_bin, timeout=15)
             mutated = any(
                 restore_stats.get(k, 0) > 0
                 for k in ("restored_files", "restored_symlinks", "removed_files", "removed_dirs")
             )
             if mutated or not pre_status.get("ok"):
-                restart_info = self._restart(
+                restart_info = checked(self._restart,
                     home=target_home,
                     octopus_bin=self.octopus_bin,
                     wait_timeout=DEFAULT_RESTART_WAIT_SECONDS,
@@ -638,9 +726,11 @@ class OctopusGuard:
                 restart_info["skipped"] = "already_ready_and_unchanged"
 
         # 5. Post-rollback checks: declarative JSON + doctor + status.
-        post_json = check_declarative_json(target_home)
-        post_doctor = self._doctor(target_home, octopus_bin=self.octopus_bin)
-        post_status = self._status(target_home, octopus_bin=self.octopus_bin)
+        post_json = checked(check_declarative_json, target_home)
+        post_doctor = checked(self._doctor, target_home, octopus_bin=self.octopus_bin, timeout=20)
+        post_status = checked(self._status, target_home, octopus_bin=self.octopus_bin, timeout=15)
+
+        post_rollback_healthy = all(g.get("ok") for g in (post_json, post_doctor, post_status))
 
         # 6. Update transaction state.
         rolled_back_at = iso_utc()
@@ -650,6 +740,8 @@ class OctopusGuard:
                 "status": "rolled_back",
                 "rolled_back_at": rolled_back_at,
                 "rollback_reason": reason,
+                "rollback_applied": True,
+                "post_rollback_healthy": post_rollback_healthy,
                 "skipped_live_runs": restore_stats["skipped_live_runs"],
                 "failed_backup_dir": str(failed_backup_dir),
             }
@@ -662,8 +754,8 @@ class OctopusGuard:
             alert_info["skipped"] = "no_alert_flag"
         else:
             host = socket.gethostname()
-            doc_str = "PASS" if post_doctor.get("ok") else f"FAIL ({post_doctor.get('reason')})"
-            st_str = "READY" if post_status.get("ok") else f"NOT_READY ({post_status.get('reason')})"
+            doc_str = "PASS" if post_doctor.get("ok") else "FAIL"
+            st_str = "READY" if post_status.get("ok") else "NOT_READY"
             msg = (
                 f"[octopus-guard] ROLLBACK on {host}\n"
                 f"tx: {tx_id}\n"
@@ -674,7 +766,7 @@ class OctopusGuard:
                 f"post-status: {st_str}\n"
                 f"postmortem: {failed_backup_dir}"
             )
-            alert_info = self._alert(home=target_home, message=msg)
+            alert_info = checked(self._alert, home=target_home, message=msg)
 
         # Determine overall ok:
         # - Declarative restore and JSON check must succeed.
@@ -700,6 +792,8 @@ class OctopusGuard:
                 "failed_capture_error": failed_capture_error,
                 "restore_stats": restore_stats,
                 "restarted": restart_info.get("restarted"),
+                "rollback_applied": True,
+                "post_rollback_healthy": post_rollback_healthy,
                 "post_doctor_ok": post_doctor.get("ok"),
                 "post_status_ok": post_status.get("ok"),
                 "alert_sent": alert_info.get("sent"),
@@ -711,6 +805,8 @@ class OctopusGuard:
             "noop": False,
             "tx_id": tx_id,
             "status": "rolled_back",
+            "rollback_applied": True,
+            "post_rollback_healthy": post_rollback_healthy,
             "home": str(target_home),
             "reason": reason,
             "rolled_back_at": rolled_back_at,
@@ -776,9 +872,6 @@ class OctopusGuard:
         target_home = (home or default_octopus_home()).expanduser().resolve()
 
         with self._locked(self.healthcheck_lock_path):
-            now = utc_now()
-            now_iso = iso_utc(now)
-
             prev_state: dict[str, Any] = {
                 "consecutive_failures": 0,
                 "incident_active": False,
@@ -797,20 +890,21 @@ class OctopusGuard:
                 except Exception:
                     pass
 
-            json_gate = check_declarative_json(target_home)
-            status_gate = self._status(target_home, octopus_bin=self.octopus_bin)
-            doctor_gate = self._doctor(target_home, octopus_bin=self.octopus_bin)
+            reconcile = self.reconcile(no_alert=no_alert)
+            now = utc_now()
+            now_iso = iso_utc(now)
+            status_gate = self._status(target_home, octopus_bin=self.octopus_bin, timeout=15)
+            unit = self._unit_status(OCTOPUS_SERVICE_UNIT)
+            pid_ok = bool(unit.get("active") and (unit.get("main_pid") or 0) > 0)
 
             gates = {
-                "declarative_json": json_gate,
+                "service": {"ok": pid_ok, "reason": None if pid_ok else "systemd service or MainPID not active"},
                 "status": status_gate,
-                "doctor": doctor_gate,
+                "reconcile": reconcile,
             }
             failed_gates = [name for name, g in gates.items() if not g.get("ok")]
-            healthy = len(failed_gates) == 0
-
-            active_txs = self._load_active_txs()
-            active_tx_ids = [tx["tx_id"] for tx in active_txs if tx.get("tx_id")]
+            healthy = not failed_gates
+            active_tx_ids = reconcile["suppressible"]
 
             state = dict(prev_state)
             state["last_checked_at"] = now_iso
@@ -831,7 +925,7 @@ class OctopusGuard:
                         host = socket.gethostname()
                         msg = (
                             f"[octopus-healthcheck] RECOVERED on {host}\n"
-                            f"Octopus status & doctor are healthy again "
+                            f"Octopus service & control status are healthy again "
                             f"(after {prev_failures} consecutive failure(s))."
                         )
                         res = self._alert(home=target_home, message=msg)
@@ -841,14 +935,14 @@ class OctopusGuard:
                 reasons = []
                 for gname in failed_gates:
                     g = gates[gname]
-                    reasons.append(f"{gname}: {g.get('reason') or g.get('errors') or 'failed'}")
+                    reasons.append(gname)
                 summary = "; ".join(reasons)
 
                 state["consecutive_failures"] = failures
                 state["last_failure_at"] = now_iso
                 state["last_failure_summary"] = summary
 
-                if active_tx_ids:
+                if active_tx_ids and reconcile["ok"]:
                     alert_info = {
                         "sent": False,
                         "type": "incident",
@@ -886,12 +980,12 @@ class OctopusGuard:
                             f"consecutive_failures: {failures}\n"
                             f"failed_gates: {', '.join(failed_gates)}\n"
                             f"reason: {summary}\n"
-                            f"recovery: octopus-guard rollback latest"
+                            f"inspect: octopus-guard status; journalctl --user -u octopus.service"
                         )
                         res = self._alert(home=target_home, message=msg)
                         alert_info = {"type": "incident", **res}
-                        state["incident_active"] = True
                         if res.get("sent"):
+                            state["incident_active"] = True
                             state["last_alert_at"] = now_iso
                             state["alert_count"] = int(prev_state.get("alert_count", 0)) + 1
 

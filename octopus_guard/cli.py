@@ -18,6 +18,9 @@ from .config import (
     default_state_dir,
 )
 from .guard import GuardError, OctopusGuard
+from .snapshot import SnapshotError
+from .telegram import telegram_self_test
+from .bundles import capture_bundle, verify_bundle, stage_bundle
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -92,8 +95,21 @@ def _build_parser() -> argparse.ArgumentParser:
     # status
     sub.add_parser("status", parents=[common], help="Show active transactions, last known good snapshot, and healthcheck timer")
 
+    reconcile = sub.add_parser("reconcile", parents=[common], help="Recover expired transactions and rearm missing timers")
+    reconcile.add_argument("--no-alert", action="store_true", help="Suppress direct rollback notifications")
+    sub.add_parser("alert-self-test", parents=[common], help="Check Telegram destination and credential metadata without sending")
+    for command in ("binary-snapshot", "verify-bundle", "binary-stage"):
+        p = sub.add_parser(command, parents=[common])
+        p.add_argument("tag")
+        p.add_argument("--bundles-dir", type=Path, default=Path(__file__).resolve().parents[1] / "binary-bundles")
+        if command == "binary-snapshot":
+            p.add_argument("--root", type=Path, default=Path.home())
+            p.add_argument("--include", action="append", required=True)
+        if command == "binary-stage":
+            p.add_argument("--destination", type=Path, required=True)
+
     # healthcheck
-    p_hc = sub.add_parser("healthcheck", parents=[common], help="Run status + doctor healthcheck with consecutive-failure alerting")
+    p_hc = sub.add_parser("healthcheck", parents=[common], help="Reconcile, then check daemon/PID and bounded control readiness")
     p_hc.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
     p_hc.add_argument("--no-alert", action="store_true", help="Suppress Telegram alert delivery")
     p_hc.add_argument(
@@ -146,6 +162,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
+        if args.command in ("reconcile", "alert-self-test", "binary-snapshot", "verify-bundle", "binary-stage"):
+            if args.command == "reconcile":
+                res = guard.reconcile(no_alert=args.no_alert)
+            elif args.command == "alert-self-test":
+                res = telegram_self_test(default_octopus_home())
+            elif args.command == "binary-snapshot":
+                res = capture_bundle(args.bundles_dir, args.tag, args.root, args.include)
+            elif args.command == "binary-stage":
+                res = stage_bundle(args.bundles_dir, args.tag, args.destination)
+            else:
+                res = verify_bundle(args.bundles_dir, args.tag)
+            _print_json(res)
+            return 0 if res["ok"] else 1
+
         if args.command == "begin":
             res = guard.begin(
                 ttl=args.ttl,
@@ -265,7 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         parser.error(f"unknown command: {args.command}")
         return 2
-    except GuardError as exc:
+    except (GuardError, SnapshotError, OSError, ValueError) as exc:
         if getattr(args, "as_json", False):
             _print_json({"ok": False, "error": str(exc)})
         else:

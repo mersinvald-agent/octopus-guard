@@ -70,6 +70,8 @@ def is_excluded_rel(rel: str, st_mode: int | None = None) -> bool:
         if rel == prefix or rel.startswith(prefix + "/"):
             return True
     name = parts[-1]
+    if name.endswith(".token"):
+        return True
     if name.startswith(RESTORE_TMP_PREFIX):
         return True
     if any(name.endswith(sfx) for sfx in TRANSIENT_SUFFIXES):
@@ -175,6 +177,7 @@ def create_snapshot(
     tx_id: str = "",
     reason: str = "",
     kind: str = "snapshot",
+    scopes: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Capture a declarative snapshot of `home` into `snapshot_dir`.
 
@@ -200,6 +203,14 @@ def create_snapshot(
         and os.stat(prev_data_root).st_dev == dst_dev
     )
 
+    scopes = normalize_scopes(scopes)
+
+    def selected(rel):
+        return not scopes or any(rel == scope or rel.startswith(scope + "/") for scope in scopes)
+
+    def intersects(rel):
+        return selected(rel) or any(scope.startswith(rel + "/") for scope in scopes)
+
     entries: dict[str, dict[str, Any]] = {}
     dirs: dict[str, int] = {}
     present_roots: list[str] = []
@@ -212,7 +223,7 @@ def create_snapshot(
 
     def snapshot_one_file(src: Path, rel: str, force_mode: int | None = None) -> None:
         nonlocal copied_count, hardlinked_count, symlink_count, total_bytes
-        if not is_allowed_declarative_rel(rel):
+        if not selected(rel) or not is_allowed_declarative_rel(rel):
             return
         try:
             st = os.lstat(src)
@@ -316,6 +327,8 @@ def create_snapshot(
 
     # 1. Declarative directory trees: registry/, state/, client/package-state/
     for root_rel in DECLARATIVE_DIRS:
+        if not intersects(root_rel):
+            continue
         _assert_no_symlink_parents(home, root_rel)
         root_src = home / root_rel
         if root_src.is_symlink():
@@ -338,6 +351,8 @@ def create_snapshot(
             kept_dirnames: list[str] = []
             for dname in sorted(dirnames):
                 child_rel = f"{rel_dir}/{dname}"
+                if not intersects(child_rel):
+                    continue
                 child_path = dp / dname
                 try:
                     cst = os.lstat(child_path)
@@ -362,7 +377,7 @@ def create_snapshot(
 
     # 2. interfaces/*/environment.json (strict 0600 preservation)
     interfaces_dir = home / "interfaces"
-    if interfaces_dir.is_dir() and not interfaces_dir.is_symlink():
+    if intersects("interfaces") and interfaces_dir.is_dir() and not interfaces_dir.is_symlink():
         present_roots.append("interfaces/*/environment.json")
         for iface_entry in sorted(interfaces_dir.iterdir()):
             if not iface_entry.is_dir() or iface_entry.is_symlink():
@@ -387,6 +402,7 @@ def create_snapshot(
         "created_at": iso_utc(),
         "home": str(home),
         "present_roots": present_roots,
+        "scopes": list(scopes),
         "stats": {
             "files": copied_count + hardlinked_count,
             "copied": copied_count,
@@ -473,6 +489,12 @@ def restore_snapshot(
         raise SnapshotError(f"Invalid snapshot directory: {snapshot_dir}")
 
     manifest = read_json(manifest_path)
+    captured = normalize_scopes(manifest.get("scopes", []))
+    if captured:
+        scopes = scopes or captured
+        if not all(any(rel == limit or rel.startswith(limit + "/") for limit in captured) for rel in scopes):
+            raise SnapshotError("Restore scope exceeds the captured snapshot scope")
+
     entries: dict[str, dict[str, Any]] = manifest.get("entries", {})
     dirs: dict[str, int] = manifest.get("dirs", {})
 

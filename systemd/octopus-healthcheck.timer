@@ -2,6 +2,7 @@
 Description=Run Octopus runtime healthcheck every 3 minutes
 
 [Timer]
+OnBootSec=30s
 OnCalendar=*:0/3:00
 Persistent=true
 AccuracySec=15s

@@ -27,6 +27,7 @@ class TestHealthcheck(unittest.TestCase):
             guard_bad = OctopusGuard(
                 state_dir=root / "guard-state",
                 octopus_bin=str(unhealthy_cli),
+                unit_status_fn=lambda _: {"active": True, "main_pid": 42},
                 alert_fn=fake_alert,
             )
 
@@ -36,13 +37,13 @@ class TestHealthcheck(unittest.TestCase):
             self.assertEqual(r1["state"]["consecutive_failures"], 1)
             self.assertEqual(len(alerts), 0)
 
-            # 2nd consecutive failure: sends alert with recovery command!
+            # 2nd consecutive failure: sends alert with inspection command
             r2 = guard_bad.healthcheck(home=home, alert_cooldown_sec=900)
             self.assertFalse(r2["ok"])
             self.assertEqual(r2["state"]["consecutive_failures"], 2)
             self.assertTrue(r2["state"]["incident_active"])
             self.assertEqual(len(alerts), 1)
-            self.assertIn("octopus-guard rollback latest", alerts[0])
+            self.assertIn("octopus-guard status", alerts[0])
 
             # 3rd failure inside 15-min cooldown: rate-limited!
             r3 = guard_bad.healthcheck(home=home, alert_cooldown_sec=900)
@@ -55,6 +56,7 @@ class TestHealthcheck(unittest.TestCase):
             guard_good = OctopusGuard(
                 state_dir=root / "guard-state",
                 octopus_bin=str(healthy_cli),
+                unit_status_fn=lambda _: {"active": True, "main_pid": 42},
                 alert_fn=fake_alert,
             )
             r4 = guard_good.healthcheck(home=home)
@@ -74,6 +76,7 @@ class TestHealthcheck(unittest.TestCase):
             guard = OctopusGuard(
                 state_dir=root / "guard-state",
                 octopus_bin=str(unhealthy_cli),
+                unit_status_fn=lambda _: {"active": True, "main_pid": 42},
                 alert_fn=lambda home, message, **kw: (alerts.append(message), {"sent": True})[1],
             )
             guard.begin(ttl=60, reason="in-flight change", home=home, no_timer=True)

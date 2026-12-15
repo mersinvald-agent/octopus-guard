@@ -131,6 +131,7 @@ def get_unit_status(unit_name: str) -> dict[str, Any]:
         "NextElapseUSecRealtime",
         "LastTriggerUSec",
         "Result",
+        "MainPID",
     ]
     try:
         proc = subprocess.run(
@@ -153,7 +154,8 @@ def get_unit_status(unit_name: str) -> dict[str, Any]:
     active_state = parsed.get("ActiveState", "unknown")
     return {
         "unit": unit_name,
-        "active": active_state == "active",
+        "active": proc.returncode == 0 and active_state == "active",
+        "main_pid": int(parsed["MainPID"]) if parsed.get("MainPID", "").isdigit() else 0,
         "load_state": parsed.get("LoadState", "unknown"),
         "active_state": active_state,
         "sub_state": parsed.get("SubState", "unknown"),

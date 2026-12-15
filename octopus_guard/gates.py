@@ -21,11 +21,6 @@ def check_declarative_json(home: Path) -> dict[str, Any]:
         if p.exists():
             candidates.append(p)
 
-    interfaces_dir = home / "interfaces"
-    if interfaces_dir.is_dir():
-        for env_file in sorted(interfaces_dir.glob("*/environment.json")):
-            candidates.append(env_file)
-
     reg_iface_dir = home / "registry" / "interface"
     if reg_iface_dir.is_dir():
         for name in ("octopus_os.json", "interface.json"):
@@ -40,7 +35,7 @@ def check_declarative_json(home: Path) -> dict[str, Any]:
             if not isinstance(parsed, dict):
                 errors.append({"path": str(path), "error": "expected JSON object"})
         except Exception as exc:
-            errors.append({"path": str(path), "error": str(exc)})
+            errors.append({"path": str(path), "error": type(exc).__name__})
 
     return {
         "name": "declarative_json",

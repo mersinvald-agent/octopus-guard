@@ -57,8 +57,8 @@ class TestOctopusGuard(unittest.TestCase):
             disarm_timer_fn=disarm_fn,
             restart_fn=restart_fn,
             alert_fn=alert_fn,
-            unit_status_fn=lambda u: {"unit": u, "active": True, "active_state": "active"},
-            healthcheck_timer_status_fn=lambda: {"unit": "octopus-healthcheck.timer", "active": True, "active_state": "active"},
+            unit_status_fn=lambda u: {"unit": u, "active": True, "active_state": "active", "sub_state": "waiting"},
+            healthcheck_timer_status_fn=lambda: {"unit": "octopus-healthcheck.timer", "active": True, "active_state": "active", "sub_state": "waiting"},
             verify_fn=verify_fn,
         )
 
