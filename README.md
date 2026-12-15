@@ -23,6 +23,17 @@ Zero external dependencies — pure Python 3 standard library.
 
 4. **`rollback <tx_id|latest>`** is serialized via `fcntl.flock` and fully idempotent (if `<tx_id>` is already `committed`, a racing timer exits `0` quietly). Otherwise it disarms the timer, saves a postmortem copy of the broken state to `failed/<tx_id>/`, atomically syncs declarative files back from the snapshot (deleting extraneous added files and enforcing `0600` on `environment.json`), restarts `octopus.service` when needed and waits up to 45s for readiness, runs post-rollback `doctor`/`status`, and sends a 0-token Telegram alert directly via Bot API (reading `TELEGRAM_BOT_TOKEN` from `interfaces/world_telegram/environment.json`, never logging the token).
 
+   Rollback compares SHA-256 and restores only changed, deleted, or added declarative files.
+   Pass repeatable `--scope RELPATH` on `begin` to narrow manual and automatic rollback,
+   or on `rollback` to select paths for that invocation. Paths are relative to Octopus Home;
+   traversal and symlink parents are refused. Scope is not a transaction write log: unrelated
+   edits **within** the selected scope are still eligible.
+   By default, changed, added or deleted `state/runs/*.json` are left alone and reported
+   under `restore.skipped_live_runs` (with a warning). A directory scope does not opt in.
+   An exact run-file scope opts in for that run only; manual `rollback --include-live-runs`
+   opts in for all run files within scope. Use either opt-in only when the run has not
+   advanced in the ledger since the snapshot. The timer never sets `--include-live-runs`.
+
 5. **`healthcheck`** runs `status` + `doctor` + declarative JSON checks on a 3-minute systemd timer. After 2 consecutive failures with no active transaction, it sends a rate-limited (15 min) 0-token Telegram alert with the recovery command `octopus-guard rollback latest`, and sends a recovery notice once healthy again.
 
 ## Usage

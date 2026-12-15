@@ -49,6 +49,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # begin
     p_begin = sub.add_parser("begin", parents=[common], help="Snapshot declarative state and arm rollback timer")
+    p_begin.add_argument("--scope", action="append", default=[], metavar="RELPATH",
+                           help="Restrict rollback to a declarative file or subtree (repeatable)")
     p_begin.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Auto-rollback TTL in seconds (default: 120)")
     p_begin.add_argument("--reason", default="unspecified", help="Reason for the change")
     p_begin.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
@@ -77,10 +79,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # rollback
     p_rb = sub.add_parser("rollback", parents=[common], help="Rollback declarative state to a snapshot")
+    p_rb.add_argument("--scope", action="append", default=[], metavar="RELPATH",
+                           help="Restrict rollback to a declarative file or subtree (repeatable)")
     p_rb.add_argument("target", help="Transaction ID or `latest`")
     p_rb.add_argument("--reason", default="manual", help="Reason for rollback")
     p_rb.add_argument("--no-restart", action="store_true", help="Do not restart octopus.service")
     p_rb.add_argument("--no-alert", action="store_true", help="Do not send Telegram alert")
+    p_rb.add_argument("--include-live-runs", action="store_true",
+                      help="Permit rollback of live run JSON within the selected scope")
     p_rb.add_argument("--force", action="store_true", help="Force rollback even for an already committed/rolled-back tx_id")
 
     # status
@@ -148,6 +154,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 no_timer=args.no_timer,
                 no_restart=args.no_restart,
                 no_alert=args.no_alert,
+                scopes=args.scope,
             )
             if args.as_json:
                 _print_json(res)
@@ -194,10 +201,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 no_restart=args.no_restart,
                 no_alert=args.no_alert,
                 force=args.force,
+                scopes=args.scope,
+                include_live_runs=args.include_live_runs,
             )
             if args.as_json:
                 _print_json(res)
             else:
+                skipped = res.get("restore", {}).get("skipped_live_runs", [])
+                if skipped:
+                    print("WARNING: preserved changed live runs: " + ", ".join(skipped))
                 if res.get("noop"):
                     print(f"rollback noop for {res.get('tx_id')}: {res.get('status')}")
                 elif res.get("ok"):

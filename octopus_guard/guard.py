@@ -34,6 +34,7 @@ from .snapshot import (
     SnapshotError,
     create_snapshot,
     list_snapshots,
+    normalize_scopes,
     restore_snapshot,
     rotate_snapshots,
 )
@@ -181,7 +182,9 @@ class OctopusGuard:
         no_timer: bool = False,
         no_restart: bool = False,
         no_alert: bool = False,
+        scopes: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        scopes = normalize_scopes(scopes)
         if ttl < 1:
             raise GuardError(f"TTL must be >= 1 second, got {ttl}")
         target_home = (home or default_octopus_home()).expanduser().resolve()
@@ -223,6 +226,7 @@ class OctopusGuard:
                 "snapshot_dir": str(snapshot_dir),
                 "no_restart": bool(no_restart),
                 "no_alert": bool(no_alert),
+                "scopes": list(scopes),
             }
             active_path = self._active_tx_path(tx_id)
             atomic_write_json(active_path, tx_record, mode=0o600)
@@ -456,6 +460,8 @@ class OctopusGuard:
         no_restart: bool = False,
         no_alert: bool = False,
         force: bool = False,
+        scopes: tuple[str, ...] = (),
+        include_live_runs: bool = False,
     ) -> dict[str, Any]:
         with self._locked():
             return self._rollback_unlocked(
@@ -464,6 +470,8 @@ class OctopusGuard:
                 no_restart=no_restart,
                 no_alert=no_alert,
                 force=force,
+                scopes=scopes,
+                include_live_runs=include_live_runs,
             )
 
     def _resolve_rollback_target(
@@ -516,6 +524,8 @@ class OctopusGuard:
         no_restart: bool = False,
         no_alert: bool = False,
         force: bool = False,
+        scopes: tuple[str, ...] = (),
+        include_live_runs: bool = False,
     ) -> dict[str, Any]:
         is_latest_request = tx_id_or_latest == "latest"
         tx_id, meta, snapshot_dir, is_active, err = self._resolve_rollback_target(tx_id_or_latest)
@@ -555,6 +565,7 @@ class OctopusGuard:
         if not (snapshot_dir / "manifest.json").is_file():
             return {"ok": False, "tx_id": tx_id, "error": f"snapshot missing: {snapshot_dir}"}
 
+        scopes = normalize_scopes(scopes or meta.get("scopes", ()))
         effective_no_restart = bool(no_restart) or (is_active and bool(meta.get("no_restart")))
         effective_no_alert = bool(no_alert) or (is_active and bool(meta.get("no_alert")))
 
@@ -586,7 +597,10 @@ class OctopusGuard:
 
         # 3. Restore declarative files atomically from snapshot.
         try:
-            restore_stats = restore_snapshot(home=target_home, snapshot_dir=snapshot_dir)
+            restore_stats = restore_snapshot(
+                home=target_home, snapshot_dir=snapshot_dir,
+                scopes=scopes, include_live_runs=include_live_runs,
+            )
         except Exception as exc:
             self._log_history(
                 "rollback_failed",
@@ -636,6 +650,7 @@ class OctopusGuard:
                 "status": "rolled_back",
                 "rolled_back_at": rolled_back_at,
                 "rollback_reason": reason,
+                "skipped_live_runs": restore_stats["skipped_live_runs"],
                 "failed_backup_dir": str(failed_backup_dir),
             }
             atomic_write_json(self._completed_tx_path(tx_id), completed_record, mode=0o600)

@@ -62,6 +62,31 @@ class TestOctopusGuard(unittest.TestCase):
             verify_fn=verify_fn,
         )
 
+    def test_ttl_rollback_preserves_new_live_run_state_and_postmortem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = build_fake_home(root)
+            guard = self._make_guard(root, write_fake_octopus_cli(root / "fake-octopus"),
+                                     [], [], [], [])
+            tx = guard.begin(home=home, no_alert=True)["tx_id"]
+            run = home / "state/runs/run_home.json"
+            run.write_text('{"next_epoch":2}')
+            other = home / "registry/added.json"
+            other.write_text("{}")
+            result = guard.rollback(tx, reason="ttl_expired", no_restart=True)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["restore"]["skipped_live_runs"], ["state/runs/run_home.json"])
+            self.assertEqual(run.read_text(), '{"next_epoch":2}')
+            self.assertFalse(other.exists())
+            failed = guard.failed_dir / tx
+            self.assertEqual((failed / "data/state/runs/run_home.json").read_text(), run.read_text())
+            self.assertTrue((failed / "data/registry/added.json").exists())
+            self.assertFalse((failed / "data/ledger").exists())
+            env = failed / "data/interfaces/world_telegram/environment.json"
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+            completed = json.loads(guard._completed_tx_path(tx).read_text())
+            self.assertEqual(completed["skipped_live_runs"], ["state/runs/run_home.json"])
+
     def test_begin_verify_commit_marks_lkg_and_disarms_timer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

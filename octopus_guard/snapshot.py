@@ -46,7 +46,7 @@ def is_allowed_declarative_rel(rel: str) -> bool:
     if not rel or rel.startswith("/") or "\\" in rel:
         return False
     parts = PurePosixPath(rel).parts
-    if any(p in ("", ".", "..") for p in parts):
+    if not parts or any(p == ".." for p in parts):
         return False
     if parts[0] == "ledger":
         return False
@@ -78,6 +78,34 @@ def is_excluded_rel(rel: str, st_mode: int | None = None) -> bool:
         if not (stat.S_ISREG(st_mode) or stat.S_ISDIR(st_mode) or stat.S_ISLNK(st_mode)):
             return True
     return False
+
+
+def normalize_scopes(scopes: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    normalized = []
+    for raw in scopes:
+        rel = PurePosixPath(raw).as_posix()
+        if ("\x00" in raw or not is_allowed_declarative_rel(rel)
+                or any(is_excluded_rel(parent.as_posix())
+                       for parent in (PurePosixPath(rel), *PurePosixPath(rel).parents)
+                       if parent.parts)):
+            raise SnapshotError(f"Invalid declarative scope: {raw!r}")
+        if rel not in normalized:
+            normalized.append(rel)
+    return tuple(normalized)
+
+
+def _assert_no_symlink_parents(root: Path, rel: str) -> None:
+    parent = root
+    for part in PurePosixPath(rel).parts[:-1]:
+        parent = parent / part
+        if parent.is_symlink():
+            raise SnapshotError(f"Refusing to traverse symlink parent: {parent}")
+
+
+def _live_run(rel: str) -> bool:
+    parts = PurePosixPath(rel).parts
+    return (len(parts) == 3 and parts[:2] == ("state", "runs")
+            and parts[-1].endswith(".json"))
 
 
 def _file_sha256(path: Path) -> str:
@@ -288,7 +316,10 @@ def create_snapshot(
 
     # 1. Declarative directory trees: registry/, state/, client/package-state/
     for root_rel in DECLARATIVE_DIRS:
+        _assert_no_symlink_parents(home, root_rel)
         root_src = home / root_rel
+        if root_src.is_symlink():
+            raise SnapshotError(f"Declarative root is a symlink: {root_rel}")
         if not root_src.exists():
             continue
         present_roots.append(root_rel)
@@ -331,7 +362,7 @@ def create_snapshot(
 
     # 2. interfaces/*/environment.json (strict 0600 preservation)
     interfaces_dir = home / "interfaces"
-    if interfaces_dir.is_dir():
+    if interfaces_dir.is_dir() and not interfaces_dir.is_symlink():
         present_roots.append("interfaces/*/environment.json")
         for iface_entry in sorted(interfaces_dir.iterdir()):
             if not iface_entry.is_dir() or iface_entry.is_symlink():
@@ -414,7 +445,10 @@ def _atomic_replace_symlink(target: str, dst: Path) -> None:
         raise
 
 
-def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
+def restore_snapshot(
+    home: Path, snapshot_dir: Path, *,
+    scopes: tuple[str, ...] = (), include_live_runs: bool = False,
+) -> dict[str, Any]:
     """Atomically sync declarative state in `home` back to `snapshot_dir`.
 
     - Never touches `ledger/`, `app-server-control/`, `client/logs/`, `state/runtime-instance/`,
@@ -422,6 +456,15 @@ def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
     - Removes extraneous files/directories added inside declarative roots after snapshot time.
     - Restores `interfaces/*/environment.json` with strict `0600` permissions.
     """
+    scopes = normalize_scopes(scopes)
+
+    def selected(rel: str) -> bool:
+        return not scopes or any(rel == scope or rel.startswith(scope + "/") for scope in scopes)
+
+    def protected(rel: str) -> bool:
+        return _live_run(rel) and not include_live_runs and rel not in scopes
+
+    skipped_live_runs: set[str] = set()
     t0 = time.monotonic()
     home = home.resolve()
     manifest_path = snapshot_dir / "manifest.json"
@@ -432,12 +475,19 @@ def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
     manifest = read_json(manifest_path)
     entries: dict[str, dict[str, Any]] = manifest.get("entries", {})
     dirs: dict[str, int] = manifest.get("dirs", {})
-    present_roots: set[str] = set(manifest.get("present_roots", []))
 
     # Validate all manifest paths upfront before mutating anything.
     for rel in list(dirs.keys()) + list(entries.keys()):
-        if not is_allowed_declarative_rel(rel):
+        if (not is_allowed_declarative_rel(rel) or is_excluded_rel(rel)
+                or PurePosixPath(rel).as_posix() != rel):
             raise SnapshotError(f"Refusing to restore disallowed path from manifest: {rel}")
+
+    for rel in [*scopes, *DECLARATIVE_DIRS, *dirs, *entries]:
+        if selected(rel):
+            _assert_no_symlink_parents(home, rel)
+    for rel in entries:
+        if selected(rel):
+            _assert_no_symlink_parents(data_root, rel)
 
     restored_files = 0
     unchanged_files = 0
@@ -449,92 +499,84 @@ def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
 
     # 1. Ensure all snapshot directories exist (shallowest first).
     for rel_dir in sorted(dirs.keys(), key=lambda p: (p.count("/"), p)):
+        if not selected(rel_dir):
+            continue
         dst_dir = home / rel_dir
         if dst_dir.is_symlink() or (dst_dir.exists() and not dst_dir.is_dir()):
-            dst_dir.unlink()
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(dst_dir, dirs[rel_dir])
-        except OSError:
-            pass
+            raise SnapshotError(f"Restore directory has conflicting type: {rel_dir}")
+        if not protected(rel_dir):
+            dst_dir.mkdir(parents=True, exist_ok=True)
 
     # 2. Restore files and symlinks atomically.
     for rel in sorted(entries.keys()):
+        if not selected(rel):
+            continue
         meta = entries[rel]
         dst = home / rel
         etype = meta.get("type")
-
         if etype == "symlink":
             target = meta["target"]
             if dst.is_symlink() and os.readlink(dst) == target:
                 unchanged_files += 1
+            elif protected(rel):
+                skipped_live_runs.add(rel)
             else:
                 if dst.is_dir() and not dst.is_symlink():
-                    shutil.rmtree(dst)
+                    dst.rmdir()  # Never erase descendants of a conflicting directory.
                 _atomic_replace_symlink(target, dst)
                 restored_symlinks += 1
             continue
 
         if etype != "file":
-            continue
-
-        src = data_root / rel
-        if not src.is_file():
-            raise SnapshotError(f"Snapshot file missing from archive: {src}")
+            raise SnapshotError(f"Invalid snapshot entry type: {rel}")
 
         target_mode = 0o600 if is_environment_json(rel) else int(meta.get("mode", 0o600))
-        expected_size = int(meta.get("size", -1))
-        expected_sha = meta.get("sha256")
-        src_stat = meta.get("src_stat")
-
-        need_rewrite = True
-        if dst.exists() and not dst.is_symlink() and dst.is_file():
-            try:
-                cur_st = os.lstat(dst)
-                if src_stat is not None and _stat_signature(cur_st) == src_stat:
-                    if stat.S_IMODE(cur_st.st_mode) == target_mode:
-                        need_rewrite = False
-                        unchanged_files += 1
-                    else:
-                        os.chmod(dst, target_mode)
-                        need_rewrite = False
-                        chmod_only_files += 1
-                elif cur_st.st_size == expected_size and expected_sha:
-                    if _file_sha256(dst) == expected_sha:
-                        need_rewrite = False
-                        if stat.S_IMODE(cur_st.st_mode) != target_mode:
-                            os.chmod(dst, target_mode)
-                            chmod_only_files += 1
-                        else:
-                            unchanged_files += 1
-            except OSError:
-                need_rewrite = True
-        elif dst.is_dir() and not dst.is_symlink():
-            shutil.rmtree(dst)
-
-        if need_rewrite:
+        try:
+            current = dst.lstat()
+            same_content = (stat.S_ISREG(current.st_mode)
+                            and current.st_size == meta["size"]
+                            and _file_sha256(dst) == meta["sha256"])
+        except FileNotFoundError:
+            current, same_content = None, False
+        if same_content and stat.S_IMODE(current.st_mode) == target_mode:
+            unchanged_files += 1
+        elif protected(rel):
+            skipped_live_runs.add(rel)
+        elif same_content:
+            os.chmod(dst, target_mode)
+            chmod_only_files += 1
+        else:
+            src = data_root / rel
+            if src.is_symlink() or not src.is_file() or _file_sha256(src) != meta["sha256"]:
+                raise SnapshotError(f"Snapshot data missing or corrupt: {rel}")
+            if dst.is_dir() and not dst.is_symlink():
+                dst.rmdir()
             _atomic_stage_restore_file(src, dst, mode=target_mode)
             restored_files += 1
-
         if is_environment_json(rel):
-            os.chmod(dst, 0o600)
             env_files_verified += 1
 
     # 3. Remove extraneous files and directories inside declarative trees.
     for root_rel in DECLARATIVE_DIRS:
         root_dst = home / root_rel
-        if not root_dst.exists():
+        if not root_dst.is_dir() or root_dst.is_symlink():
             continue
-        if root_rel not in present_roots:
-            # Root did not exist when snapshot was taken; do not blindly wipe unknown dirs.
+        if not selected(root_rel) and not any(scope.startswith(root_rel + "/") for scope in scopes):
             continue
 
-        for dirpath, dirnames, filenames in os.walk(root_dst, topdown=False, followlinks=False):
+        # Walk top-down to avoid descending into excluded runtime subtrees.
+        walked = []
+        for dirpath, dirnames, filenames in os.walk(root_dst, followlinks=False):
             dp = Path(dirpath)
             rel_dir = dp.relative_to(home).as_posix()
-            if is_excluded_rel(rel_dir):
-                continue
+            dirnames[:] = [
+                name for name in dirnames if not is_excluded_rel(f"{rel_dir}/{name}")
+                and (selected(f"{rel_dir}/{name}")
+                     or any(scope.startswith(f"{rel_dir}/{name}/") for scope in scopes))
+            ]
+            walked.append((dp, rel_dir, list(dirnames), filenames))
 
+        for dp, rel_dir, dirnames, filenames in reversed(walked):
             for fname in filenames:
                 file_rel = f"{rel_dir}/{fname}"
                 fpath = dp / fname
@@ -544,7 +586,11 @@ def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
                     continue
                 if is_excluded_rel(file_rel, fst.st_mode):
                     continue
-                if file_rel not in entries:
+                if file_rel in entries or not selected(file_rel):
+                    continue
+                if protected(file_rel):
+                    skipped_live_runs.add(file_rel)
+                else:
                     try:
                         fpath.unlink()
                         removed_files += 1
@@ -559,6 +605,11 @@ def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
                 except FileNotFoundError:
                     continue
                 if is_excluded_rel(child_rel, cst.st_mode):
+                    continue
+                if not selected(child_rel):
+                    continue
+                if protected(child_rel) and child_rel not in dirs and child_rel not in entries:
+                    skipped_live_runs.add(child_rel)
                     continue
                 if stat.S_ISLNK(cst.st_mode):
                     if child_rel not in entries:
@@ -575,19 +626,19 @@ def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
 
     # 4. Prune extraneous interfaces/*/environment.json (only environment.json, never interface data).
     interfaces_dir = home / "interfaces"
-    if interfaces_dir.is_dir() and "interfaces/*/environment.json" in present_roots:
+    if interfaces_dir.is_dir() and not interfaces_dir.is_symlink():
         for iface_entry in sorted(interfaces_dir.iterdir()):
             if not iface_entry.is_dir() or iface_entry.is_symlink():
                 continue
             env_file = iface_entry / "environment.json"
             if env_file.exists() or env_file.is_symlink():
                 rel = f"interfaces/{iface_entry.name}/environment.json"
-                if rel not in entries:
+                if selected(rel) and rel not in entries:
                     env_file.unlink()
                     removed_files += 1
 
     # 5. Prune extraneous host.json if it did not exist at snapshot time.
-    if "host.json" not in entries:
+    if selected("host.json") and "host.json" not in entries:
         host_json = home / "host.json"
         if host_json.exists() or host_json.is_symlink():
             host_json.unlink()
@@ -603,6 +654,11 @@ def restore_snapshot(home: Path, snapshot_dir: Path) -> dict[str, Any]:
         "removed_dirs": removed_dirs,
         "env_files_chmod_0600": env_files_verified,
         "duration_ms": duration_ms,
+        "scopes": list(scopes),
+        "include_live_runs": include_live_runs,
+        "skipped_live_runs": sorted(skipped_live_runs),
+        "warnings": (["Changed live run records were preserved; see skipped_live_runs."]
+                     if skipped_live_runs else []),
     }
 
 

@@ -137,6 +137,63 @@ class TestSnapshotAndRestore(unittest.TestCase):
             self.assertTrue(s1_blob.read_bytes().startswith(b"BINARYDATA"))
             self.assertTrue(s2_blob.read_bytes().startswith(b"BINARYDATA"))
 
+    def test_live_records_need_exact_scope_or_include_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = build_fake_home(root)
+            runs = home / "state/runs"
+            deleted = runs / "deleted.json"
+            deleted.write_text('{"before":true}')
+            snap = root / "snap"
+            create_snapshot(home, snap)
+            live = runs / "run_home.json"
+            original = live.read_bytes()
+            live.write_text('{"epoch":2}')
+            deleted.unlink()
+            added = runs / "added.json"
+            added.write_text("{}")
+            (home / "host.json").write_text('{"new":true}')
+            result = restore_snapshot(home, snap, scopes=("./state//runs/",))
+            self.assertEqual(result["skipped_live_runs"], [
+                "state/runs/added.json", "state/runs/deleted.json", "state/runs/run_home.json",
+            ])
+            self.assertEqual(live.read_text(), '{"epoch":2}')
+            self.assertTrue(added.exists())
+            self.assertFalse(deleted.exists())
+            restore_snapshot(home, snap, scopes=("state/runs/run_home.json",))
+            self.assertEqual(live.read_bytes(), original)
+            restore_snapshot(home, snap, scopes=("state/runs",), include_live_runs=True)
+            self.assertFalse(added.exists())
+            self.assertEqual(deleted.read_text(), '{"before":true}')
+            self.assertEqual((home / "host.json").read_text(), '{"new":true}')
+
+    def test_scope_delete_restore_unchanged_and_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = build_fake_home(root)
+            snap = root / "snap"
+            create_snapshot(home, snap)
+            os_json = home / "registry/interface/world_operator_chat_home/octopus_os.json"
+            scope = os_json.relative_to(home).as_posix()
+            inode = os_json.stat().st_ino
+            restore_snapshot(home, snap, scopes=(scope,))
+            self.assertEqual(os_json.stat().st_ino, inode)
+            os_json.unlink()
+            extra = os_json.with_name("new.json")
+            extra.write_text("{}")
+            restore_snapshot(home, snap, scopes=(scope, extra.relative_to(home).as_posix()))
+            self.assertTrue(os_json.is_file())
+            self.assertFalse(extra.exists())
+            sentinel = home / "ledger/sentinel"
+            sentinel.write_text("keep")
+            alias = home / "registry/alias"
+            alias.symlink_to(sentinel.parent, target_is_directory=True)
+            for scope in ("state/../ledger", "/state", "ledger", "registry/alias/sentinel",
+                          "state/runtime-instance/subdirectory", "."):
+                with self.subTest(scope=scope), self.assertRaises(SnapshotError):
+                    restore_snapshot(home, snap, scopes=(scope,))
+            self.assertEqual(sentinel.read_text(), "keep")
+
     def test_rotation_keeps_max_and_protects_active_and_lkg(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
