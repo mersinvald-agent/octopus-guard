@@ -1,0 +1,9 @@
+[Unit]
+Description=Octopus runtime healthcheck (0-token watchdog)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/octopus-guard healthcheck
+TimeoutStartSec=90
+UMask=0077
+NoNewPrivileges=true

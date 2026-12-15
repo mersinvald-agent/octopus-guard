@@ -1,0 +1,261 @@
+"""Command-line interface for octopus-guard."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from . import __version__
+from .config import (
+    DEFAULT_ALERT_COOLDOWN_SECONDS,
+    DEFAULT_HEALTHCHECK_FAIL_THRESHOLD,
+    DEFAULT_TTL_SECONDS,
+    default_octopus_home,
+    default_state_dir,
+)
+from .guard import GuardError, OctopusGuard
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help=f"Guard state directory (default: {default_state_dir()})",
+    )
+    common.add_argument(
+        "--octopus-bin",
+        default=None,
+        help="Path to octopus binary (default: OCTOPUS_BIN / PATH / ~/.local/bin/octopus)",
+    )
+    common.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="octopus-guard",
+        description="Transactional declarative snapshot, dead-man's switch rollback, and healthcheck for Octopus.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # begin
+    p_begin = sub.add_parser("begin", parents=[common], help="Snapshot declarative state and arm rollback timer")
+    p_begin.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS, help="Auto-rollback TTL in seconds (default: 120)")
+    p_begin.add_argument("--reason", default="unspecified", help="Reason for the change")
+    p_begin.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
+    p_begin.add_argument("--no-timer", action="store_true", help="Do not arm a systemd rollback timer (testing only)")
+    p_begin.add_argument("--no-restart", action="store_true", help="Pass --no-restart to the armed rollback timer")
+    p_begin.add_argument("--no-alert", action="store_true", help="Pass --no-alert to the armed rollback timer")
+
+    # verify
+    p_verify = sub.add_parser("verify", parents=[common], help="Run Octopus verification gates")
+    p_verify.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
+    p_verify.add_argument("--allow-package-drift", action="store_true", help="Skip `octopus packages check` gate")
+    p_verify.add_argument("--smoke-cmd", default=None, help="Optional shell smoke test command (must exit 0)")
+
+    # commit
+    p_commit = sub.add_parser("commit", parents=[common], help="Verify gates and commit an active transaction")
+    p_commit.add_argument("tx_id", help="Transaction ID returned by `begin`")
+    p_commit.add_argument("--allow-package-drift", action="store_true", help="Skip `octopus packages check` gate")
+    p_commit.add_argument("--smoke-cmd", default=None, help="Optional shell smoke test command (must exit 0)")
+    p_commit.add_argument(
+        "--auto-rollback-on-fail",
+        action="store_true",
+        help="Immediately rollback if verification fails",
+    )
+    p_commit.add_argument("--no-restart", action="store_true", help="If auto-rollback triggers, do not restart octopus.service")
+    p_commit.add_argument("--no-alert", action="store_true", help="If auto-rollback triggers, do not send Telegram alert")
+
+    # rollback
+    p_rb = sub.add_parser("rollback", parents=[common], help="Rollback declarative state to a snapshot")
+    p_rb.add_argument("target", help="Transaction ID or `latest`")
+    p_rb.add_argument("--reason", default="manual", help="Reason for rollback")
+    p_rb.add_argument("--no-restart", action="store_true", help="Do not restart octopus.service")
+    p_rb.add_argument("--no-alert", action="store_true", help="Do not send Telegram alert")
+    p_rb.add_argument("--force", action="store_true", help="Force rollback even for an already committed/rolled-back tx_id")
+
+    # status
+    sub.add_parser("status", parents=[common], help="Show active transactions, last known good snapshot, and healthcheck timer")
+
+    # healthcheck
+    p_hc = sub.add_parser("healthcheck", parents=[common], help="Run status + doctor healthcheck with consecutive-failure alerting")
+    p_hc.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
+    p_hc.add_argument("--no-alert", action="store_true", help="Suppress Telegram alert delivery")
+    p_hc.add_argument(
+        "--fail-threshold",
+        type=int,
+        default=DEFAULT_HEALTHCHECK_FAIL_THRESHOLD,
+        help=f"Consecutive failures before alerting (default: {DEFAULT_HEALTHCHECK_FAIL_THRESHOLD})",
+    )
+    p_hc.add_argument(
+        "--alert-cooldown",
+        type=int,
+        default=int(os.environ.get("OCTOPUS_GUARD_ALERT_COOLDOWN_SEC", DEFAULT_ALERT_COOLDOWN_SECONDS)),
+        help=f"Minimum seconds between repeated alerts (default: {DEFAULT_ALERT_COOLDOWN_SECONDS})",
+    )
+
+    return parser
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
+
+
+def _print_verify_human(report: dict[str, Any]) -> None:
+    status_word = "PASS" if report.get("ok") else "FAIL"
+    print(f"verify: {status_word} (home={report.get('home')})")
+    for name, gate in report.get("gates", {}).items():
+        if gate.get("skipped"):
+            tag = "SKIP"
+        elif gate.get("ok"):
+            tag = "PASS"
+        else:
+            tag = "FAIL"
+        detail = ""
+        if not gate.get("ok"):
+            reason = gate.get("reason")
+            if not reason and gate.get("errors"):
+                first = gate["errors"][0]
+                reason = f"{first.get('path')}: {first.get('error')}"
+            detail = f" - {reason}" if reason else ""
+        print(f"  [{tag}] {name}{detail}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    guard = OctopusGuard(
+        state_dir=args.state_dir,
+        octopus_bin=args.octopus_bin,
+    )
+
+    try:
+        if args.command == "begin":
+            res = guard.begin(
+                ttl=args.ttl,
+                reason=args.reason,
+                home=args.home,
+                no_timer=args.no_timer,
+                no_restart=args.no_restart,
+                no_alert=args.no_alert,
+            )
+            if args.as_json:
+                _print_json(res)
+            else:
+                print(res["tx_id"])
+            return 0
+
+        if args.command == "verify":
+            res = guard.verify(
+                home=args.home,
+                allow_package_drift=args.allow_package_drift,
+                smoke_cmd=args.smoke_cmd,
+            )
+            if args.as_json:
+                _print_json(res)
+            else:
+                _print_verify_human(res)
+            return 0 if res.get("ok") else 1
+
+        if args.command == "commit":
+            res = guard.commit(
+                tx_id=args.tx_id,
+                allow_package_drift=args.allow_package_drift,
+                smoke_cmd=args.smoke_cmd,
+                auto_rollback_on_fail=args.auto_rollback_on_fail,
+                no_restart=args.no_restart,
+                no_alert=args.no_alert,
+            )
+            if args.as_json:
+                _print_json(res)
+            else:
+                if res.get("ok"):
+                    print(f"committed {res['tx_id']} (last_known_good)")
+                else:
+                    print(f"commit FAILED for {args.tx_id}: {res.get('error') or res.get('status')}", file=sys.stderr)
+                    if isinstance(res.get("verify"), dict):
+                        _print_verify_human(res["verify"])
+            return 0 if res.get("ok") else 1
+
+        if args.command == "rollback":
+            res = guard.rollback(
+                tx_id_or_latest=args.target,
+                reason=args.reason,
+                no_restart=args.no_restart,
+                no_alert=args.no_alert,
+                force=args.force,
+            )
+            if args.as_json:
+                _print_json(res)
+            else:
+                if res.get("noop"):
+                    print(f"rollback noop for {res.get('tx_id')}: {res.get('status')}")
+                elif res.get("ok"):
+                    rb = res.get("restore", {})
+                    print(
+                        f"rolled back {res.get('tx_id')} (reason={res.get('reason')}, "
+                        f"restored={rb.get('restored_files', 0)}, removed={rb.get('removed_files', 0)})"
+                    )
+                else:
+                    print(f"rollback FAILED: {res.get('error') or 'post-checks failed'}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+
+        if args.command == "status":
+            res = guard.status()
+            if args.as_json:
+                _print_json(res)
+            else:
+                active = res["active_transactions"]
+                lkg = res["last_known_good"]
+                hc = res["healthcheck_timer"]
+                print(f"state_dir: {res['state_dir']}")
+                print(f"active_transactions: {len(active)}")
+                for tx in active:
+                    t_state = (tx.get("timer_status") or {}).get("active_state", "unknown")
+                    print(f"  - {tx['tx_id']} (deadline={tx.get('deadline_at')}, timer={t_state}, reason={tx.get('reason')})")
+                if lkg:
+                    print(f"last_known_good: {lkg['tx_id']} (committed={lkg.get('committed_at')})")
+                else:
+                    print("last_known_good: none")
+                print(f"snapshots: {res['snapshot_count']}")
+                print(
+                    f"healthcheck_timer: {hc.get('active_state', 'unknown')} "
+                    f"(next={hc.get('next_elapse') or 'n/a'})"
+                )
+            return 0
+
+        if args.command == "healthcheck":
+            res = guard.healthcheck(
+                home=args.home,
+                no_alert=args.no_alert,
+                fail_threshold=args.fail_threshold,
+                alert_cooldown_sec=args.alert_cooldown,
+            )
+            if args.as_json:
+                _print_json(res)
+            else:
+                tag = "HEALTHY" if res.get("ok") else "UNHEALTHY"
+                cf = (res.get("state") or {}).get("consecutive_failures", 0)
+                print(f"healthcheck: {tag} (consecutive_failures={cf})")
+                if not res.get("ok"):
+                    print(f"  failed_gates: {', '.join(res.get('failed_gates', []))}")
+            return 0 if res.get("ok") else 1
+
+        parser.error(f"unknown command: {args.command}")
+        return 2
+    except GuardError as exc:
+        if getattr(args, "as_json", False):
+            _print_json({"ok": False, "error": str(exc)})
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1

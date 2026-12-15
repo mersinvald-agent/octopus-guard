@@ -1,0 +1,907 @@
+"""Transactional guard engine: begin, verify, commit, rollback, status, and healthcheck."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import os
+import socket
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from .config import (
+    DEFAULT_ALERT_COOLDOWN_SECONDS,
+    DEFAULT_HEALTHCHECK_FAIL_THRESHOLD,
+    DEFAULT_MAX_SNAPSHOTS,
+    DEFAULT_RESTART_WAIT_SECONDS,
+    DEFAULT_TTL_SECONDS,
+    append_jsonl,
+    atomic_write_json,
+    default_guard_bin,
+    default_octopus_home,
+    default_state_dir,
+    ensure_secure_dir,
+    generate_tx_id,
+    iso_utc,
+    parse_iso_utc,
+    read_json,
+    resolve_octopus_bin,
+    utc_now,
+)
+from .gates import check_declarative_json, check_doctor, check_status, run_verify
+from .snapshot import (
+    SnapshotError,
+    create_snapshot,
+    list_snapshots,
+    restore_snapshot,
+    rotate_snapshots,
+)
+from .systemd import (
+    SystemdError,
+    arm_rollback_timer,
+    disarm_rollback_timer,
+    get_healthcheck_timer_status,
+    get_unit_status,
+    restart_octopus_and_wait,
+)
+from .telegram import send_telegram_alert
+
+
+class GuardError(RuntimeError):
+    """Raised on invalid transaction state or failed guard operation."""
+
+
+class OctopusGuard:
+    """Stateful transactional controller for safe Octopus declarative updates."""
+
+    def __init__(
+        self,
+        state_dir: Path | None = None,
+        octopus_bin: str | None = None,
+        guard_bin: Path | str | None = None,
+        max_snapshots: int = DEFAULT_MAX_SNAPSHOTS,
+        arm_timer_fn: Callable[..., dict[str, Any]] = arm_rollback_timer,
+        disarm_timer_fn: Callable[..., dict[str, Any]] = disarm_rollback_timer,
+        restart_fn: Callable[..., dict[str, Any]] = restart_octopus_and_wait,
+        alert_fn: Callable[..., dict[str, Any]] = send_telegram_alert,
+        unit_status_fn: Callable[[str], dict[str, Any]] = get_unit_status,
+        healthcheck_timer_status_fn: Callable[[], dict[str, Any]] = get_healthcheck_timer_status,
+        verify_fn: Callable[..., dict[str, Any]] = run_verify,
+        doctor_fn: Callable[..., dict[str, Any]] = check_doctor,
+        status_fn: Callable[..., dict[str, Any]] = check_status,
+    ) -> None:
+        self.state_dir = (state_dir or default_state_dir()).expanduser().resolve()
+        self.octopus_bin = resolve_octopus_bin(octopus_bin)
+        self.guard_bin = Path(guard_bin) if guard_bin else default_guard_bin()
+        self.max_snapshots = max(1, int(max_snapshots))
+
+        self._arm_timer = arm_timer_fn
+        self._disarm_timer = disarm_timer_fn
+        self._restart = restart_fn
+        self._alert = alert_fn
+        self._unit_status = unit_status_fn
+        self._healthcheck_timer_status = healthcheck_timer_status_fn
+        self._verify = verify_fn
+        self._doctor = doctor_fn
+        self._status = status_fn
+
+        self.snapshots_dir = self.state_dir / "snapshots"
+        self.active_dir = self.state_dir / "active"
+        self.completed_dir = self.state_dir / "completed"
+        self.failed_dir = self.state_dir / "failed"
+        self.history_path = self.state_dir / "history.jsonl"
+        self.lkg_path = self.state_dir / "last_known_good.json"
+        self.healthcheck_state_path = self.state_dir / "healthcheck-state.json"
+        self.lock_path = self.state_dir / "guard.lock"
+        self.healthcheck_lock_path = self.state_dir / "healthcheck.lock"
+
+    def ensure_layout(self) -> None:
+        ensure_secure_dir(self.state_dir, 0o700)
+        ensure_secure_dir(self.snapshots_dir, 0o700)
+        ensure_secure_dir(self.active_dir, 0o700)
+        ensure_secure_dir(self.completed_dir, 0o700)
+        ensure_secure_dir(self.failed_dir, 0o700)
+
+    @contextlib.contextmanager
+    def _locked(self, lock_file: Path | None = None) -> Iterator[None]:
+        self.ensure_layout()
+        target = lock_file or self.lock_path
+        fd = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _log_history(self, event: str, payload: dict[str, Any]) -> None:
+        record = {
+            "ts": iso_utc(),
+            "event": event,
+            "host": socket.gethostname(),
+            **payload,
+        }
+        append_jsonl(self.history_path, record, mode=0o600)
+
+    def _active_tx_path(self, tx_id: str) -> Path:
+        return self.active_dir / f"{tx_id}.json"
+
+    def _completed_tx_path(self, tx_id: str) -> Path:
+        return self.completed_dir / f"{tx_id}.json"
+
+    def _load_active_txs(self) -> list[dict[str, Any]]:
+        if not self.active_dir.is_dir():
+            return []
+        txs: list[dict[str, Any]] = []
+        for f in sorted(self.active_dir.glob("*.json")):
+            try:
+                txs.append(read_json(f))
+            except Exception:
+                continue
+        txs.sort(key=lambda item: (item.get("created_at", ""), item.get("tx_id", "")), reverse=True)
+        return txs
+
+    def _load_lkg(self) -> dict[str, Any] | None:
+        if not self.lkg_path.is_file():
+            return None
+        try:
+            data = read_json(self.lkg_path)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _latest_snapshot_dir(self, home: Path | None = None) -> Path | None:
+        snaps = list_snapshots(self.snapshots_dir)
+        home_str = str(home.resolve()) if home is not None else None
+        for snap in snaps:
+            if home_str is None or snap.get("home") == home_str:
+                p = Path(snap["dir"])
+                if (p / "manifest.json").is_file():
+                    return p
+        return None
+
+    def _protected_tx_ids(self) -> set[str]:
+        protected = {tx["tx_id"] for tx in self._load_active_txs() if tx.get("tx_id")}
+        lkg = self._load_lkg()
+        if lkg and lkg.get("tx_id"):
+            protected.add(str(lkg["tx_id"]))
+        return protected
+
+    # ------------------------------------------------------------------
+    # begin
+    # ------------------------------------------------------------------
+    def begin(
+        self,
+        ttl: int = DEFAULT_TTL_SECONDS,
+        reason: str = "unspecified",
+        home: Path | None = None,
+        no_timer: bool = False,
+        no_restart: bool = False,
+        no_alert: bool = False,
+    ) -> dict[str, Any]:
+        if ttl < 1:
+            raise GuardError(f"TTL must be >= 1 second, got {ttl}")
+        target_home = (home or default_octopus_home()).expanduser().resolve()
+        if not target_home.is_dir():
+            raise GuardError(f"Octopus home directory not found: {target_home}")
+
+        with self._locked():
+            now = utc_now()
+            tx_id = generate_tx_id(now)
+            while (self.snapshots_dir / tx_id).exists() or self._active_tx_path(tx_id).exists():
+                tx_id = generate_tx_id(utc_now())
+
+            prev_snap = self._latest_snapshot_dir(home=target_home)
+            snapshot_dir = self.snapshots_dir / tx_id
+            manifest = create_snapshot(
+                home=target_home,
+                snapshot_dir=snapshot_dir,
+                prev_snapshot_dir=prev_snap,
+                tx_id=tx_id,
+                reason=reason,
+                kind="snapshot",
+            )
+
+            created_at = iso_utc(now)
+            deadline_at = iso_utc(now + timedelta(seconds=int(ttl)))
+            timer_unit = f"octopus-guard-rollback-{tx_id}.timer"
+
+            tx_record: dict[str, Any] = {
+                "schema_version": 1,
+                "tx_id": tx_id,
+                "status": "active",
+                "reason": reason,
+                "ttl": int(ttl),
+                "created_at": created_at,
+                "deadline_at": deadline_at,
+                "timer_unit": timer_unit,
+                "timer_armed": False,
+                "home": str(target_home),
+                "snapshot_dir": str(snapshot_dir),
+                "no_restart": bool(no_restart),
+                "no_alert": bool(no_alert),
+            }
+            active_path = self._active_tx_path(tx_id)
+            atomic_write_json(active_path, tx_record, mode=0o600)
+
+            timer_info: dict[str, Any] | None = None
+            if not no_timer:
+                try:
+                    # Pass OCTOPUS_BIN if explicitly overridden so timers use the same binary.
+                    octo_override = os.environ.get("OCTOPUS_BIN")
+                    if self.octopus_bin and self.octopus_bin != resolve_octopus_bin(None):
+                        octo_override = self.octopus_bin
+                    timer_info = self._arm_timer(
+                        tx_id=tx_id,
+                        ttl=int(ttl),
+                        guard_bin=self.guard_bin,
+                        state_dir=self.state_dir,
+                        no_restart=no_restart,
+                        no_alert=no_alert,
+                        octopus_bin=octo_override,
+                    )
+                    tx_record["timer_armed"] = True
+                    tx_record["timer_unit"] = timer_info.get("timer_unit", timer_unit)
+                    atomic_write_json(active_path, tx_record, mode=0o600)
+                except Exception as exc:
+                    active_path.unlink(missing_ok=True)
+                    self._log_history(
+                        "begin_failed",
+                        {"tx_id": tx_id, "home": str(target_home), "reason": reason, "error": str(exc)},
+                    )
+                    raise GuardError(f"Failed to arm dead-man's switch timer: {exc}") from exc
+
+            rotated = rotate_snapshots(
+                self.snapshots_dir,
+                max_keep=self.max_snapshots,
+                protected_tx_ids=self._protected_tx_ids(),
+            )
+
+            self._log_history(
+                "begin",
+                {
+                    "tx_id": tx_id,
+                    "home": str(target_home),
+                    "reason": reason,
+                    "ttl": int(ttl),
+                    "deadline_at": deadline_at,
+                    "timer_unit": tx_record["timer_unit"],
+                    "timer_armed": tx_record["timer_armed"],
+                    "snapshot_stats": manifest.get("stats", {}),
+                    "rotated_snapshots": rotated,
+                },
+            )
+
+            return {
+                "ok": True,
+                "tx_id": tx_id,
+                "home": str(target_home),
+                "reason": reason,
+                "ttl": int(ttl),
+                "created_at": created_at,
+                "deadline_at": deadline_at,
+                "snapshot_dir": str(snapshot_dir),
+                "timer_unit": tx_record["timer_unit"],
+                "timer_armed": tx_record["timer_armed"],
+                "snapshot_stats": manifest.get("stats", {}),
+                "rotated_snapshots": rotated,
+            }
+
+    # ------------------------------------------------------------------
+    # verify
+    # ------------------------------------------------------------------
+    def verify(
+        self,
+        home: Path | None = None,
+        allow_package_drift: bool = False,
+        smoke_cmd: str | None = None,
+    ) -> dict[str, Any]:
+        target_home = (home or default_octopus_home()).expanduser().resolve()
+        return self._verify(
+            home=target_home,
+            octopus_bin=self.octopus_bin,
+            allow_package_drift=allow_package_drift,
+            smoke_cmd=smoke_cmd,
+            include_packages=True,
+        )
+
+    # ------------------------------------------------------------------
+    # commit
+    # ------------------------------------------------------------------
+    def commit(
+        self,
+        tx_id: str,
+        allow_package_drift: bool = False,
+        smoke_cmd: str | None = None,
+        auto_rollback_on_fail: bool = False,
+        no_restart: bool = False,
+        no_alert: bool = False,
+    ) -> dict[str, Any]:
+        with self._locked():
+            active_path = self._active_tx_path(tx_id)
+            completed_path = self._completed_tx_path(tx_id)
+
+            if not active_path.is_file():
+                if completed_path.is_file():
+                    comp = read_json(completed_path)
+                    status = comp.get("status")
+                    if status == "committed":
+                        return {
+                            "ok": True,
+                            "tx_id": tx_id,
+                            "status": "already_committed",
+                            "committed_at": comp.get("committed_at"),
+                        }
+                    return {
+                        "ok": False,
+                        "tx_id": tx_id,
+                        "status": status or "completed",
+                        "error": f"transaction {tx_id} is already {status}",
+                    }
+                return {
+                    "ok": False,
+                    "tx_id": tx_id,
+                    "error": f"transaction not found: {tx_id}",
+                }
+
+            tx = read_json(active_path)
+            target_home = Path(tx["home"]).resolve()
+
+            verify_report = self._verify(
+                home=target_home,
+                octopus_bin=self.octopus_bin,
+                allow_package_drift=allow_package_drift,
+                smoke_cmd=smoke_cmd,
+                include_packages=True,
+            )
+
+            if not verify_report.get("ok"):
+                self._log_history(
+                    "commit_failed",
+                    {
+                        "tx_id": tx_id,
+                        "home": str(target_home),
+                        "failed_gates": verify_report.get("failed_gates", []),
+                        "auto_rollback_on_fail": bool(auto_rollback_on_fail),
+                    },
+                )
+                if auto_rollback_on_fail:
+                    rb_report = self._rollback_unlocked(
+                        tx_id_or_latest=tx_id,
+                        reason="verify_failed",
+                        no_restart=no_restart or bool(tx.get("no_restart")),
+                        no_alert=no_alert or bool(tx.get("no_alert")),
+                        force=False,
+                    )
+                    return {
+                        "ok": False,
+                        "tx_id": tx_id,
+                        "status": "rolled_back",
+                        "auto_rolled_back": True,
+                        "verify": verify_report,
+                        "rollback": rb_report,
+                    }
+
+                return {
+                    "ok": False,
+                    "tx_id": tx_id,
+                    "status": "active",
+                    "timer_still_armed": bool(tx.get("timer_armed")),
+                    "timer_unit": tx.get("timer_unit"),
+                    "verify": verify_report,
+                }
+
+            # Gates are green! Transition state durably BEFORE disarming timer (under guard.lock).
+            committed_at = iso_utc()
+            completed_record = {
+                **tx,
+                "status": "committed",
+                "committed_at": committed_at,
+                "last_known_good": True,
+                "verify_summary": {
+                    "ok": True,
+                    "failed_gates": [],
+                },
+            }
+            atomic_write_json(completed_path, completed_record, mode=0o600)
+            active_path.unlink(missing_ok=True)
+
+            lkg_record = {
+                "schema_version": 1,
+                "tx_id": tx_id,
+                "home": str(target_home),
+                "snapshot_dir": tx["snapshot_dir"],
+                "reason": tx.get("reason", ""),
+                "created_at": tx.get("created_at"),
+                "committed_at": committed_at,
+            }
+            atomic_write_json(self.lkg_path, lkg_record, mode=0o600)
+
+            disarm_info: dict[str, Any] | None = None
+            if tx.get("timer_armed") and tx.get("timer_unit"):
+                disarm_info = self._disarm_timer(tx["timer_unit"])
+
+            self._log_history(
+                "commit",
+                {
+                    "tx_id": tx_id,
+                    "home": str(target_home),
+                    "committed_at": committed_at,
+                    "timer_disarmed": disarm_info,
+                },
+            )
+
+            return {
+                "ok": True,
+                "tx_id": tx_id,
+                "status": "committed",
+                "committed_at": committed_at,
+                "home": str(target_home),
+                "snapshot_dir": tx["snapshot_dir"],
+                "last_known_good": True,
+                "timer_disarmed": disarm_info,
+                "verify": verify_report,
+            }
+
+    # ------------------------------------------------------------------
+    # rollback
+    # ------------------------------------------------------------------
+    def rollback(
+        self,
+        tx_id_or_latest: str,
+        reason: str = "manual",
+        no_restart: bool = False,
+        no_alert: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        with self._locked():
+            return self._rollback_unlocked(
+                tx_id_or_latest=tx_id_or_latest,
+                reason=reason,
+                no_restart=no_restart,
+                no_alert=no_alert,
+                force=force,
+            )
+
+    def _resolve_rollback_target(
+        self,
+        tx_id_or_latest: str,
+    ) -> tuple[str | None, dict[str, Any] | None, Path | None, bool, str | None]:
+        """Return (tx_id, tx_meta, snapshot_dir, is_active, resolution_error)."""
+        if tx_id_or_latest == "latest":
+            active = self._load_active_txs()
+            if active:
+                tx = active[0]
+                return tx["tx_id"], tx, Path(tx["snapshot_dir"]), True, None
+            lkg = self._load_lkg()
+            if lkg and lkg.get("tx_id") and Path(lkg["snapshot_dir"]).is_dir():
+                return str(lkg["tx_id"]), lkg, Path(lkg["snapshot_dir"]), False, None
+            snaps = list_snapshots(self.snapshots_dir)
+            if snaps:
+                snap = snaps[0]
+                return snap["tx_id"], snap, Path(snap["dir"]), False, None
+            return None, None, None, False, "no active transactions, last_known_good, or snapshots available"
+
+        tx_id = tx_id_or_latest
+        active_path = self._active_tx_path(tx_id)
+        if active_path.is_file():
+            tx = read_json(active_path)
+            return tx_id, tx, Path(tx["snapshot_dir"]), True, None
+
+        completed_path = self._completed_tx_path(tx_id)
+        if completed_path.is_file():
+            comp = read_json(completed_path)
+            return tx_id, comp, Path(comp["snapshot_dir"]), False, None
+
+        snap_dir = self.snapshots_dir / tx_id
+        if (snap_dir / "manifest.json").is_file():
+            manifest = read_json(snap_dir / "manifest.json")
+            meta = {
+                "tx_id": tx_id,
+                "home": manifest.get("home", str(default_octopus_home())),
+                "snapshot_dir": str(snap_dir),
+                "status": "snapshot_only",
+            }
+            return tx_id, meta, snap_dir, False, None
+
+        return None, None, None, False, f"transaction or snapshot not found: {tx_id}"
+
+    def _rollback_unlocked(
+        self,
+        tx_id_or_latest: str,
+        reason: str = "manual",
+        no_restart: bool = False,
+        no_alert: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        is_latest_request = tx_id_or_latest == "latest"
+        tx_id, meta, snapshot_dir, is_active, err = self._resolve_rollback_target(tx_id_or_latest)
+        if err or tx_id is None or meta is None or snapshot_dir is None:
+            return {"ok": False, "error": err or "rollback target unavailable"}
+
+        # Idempotent guard: if an explicit tx_id is already committed or rolled back,
+        # exit 0 quietly (prevents timer vs commit race).
+        status = meta.get("status")
+        if not is_active and not is_latest_request and not force:
+            if status == "committed":
+                self._log_history(
+                    "rollback_skipped",
+                    {"tx_id": tx_id, "reason": reason, "status": "already_committed"},
+                )
+                return {
+                    "ok": True,
+                    "noop": True,
+                    "tx_id": tx_id,
+                    "status": "already_committed",
+                    "reason": reason,
+                }
+            if status == "rolled_back":
+                self._log_history(
+                    "rollback_skipped",
+                    {"tx_id": tx_id, "reason": reason, "status": "already_rolled_back"},
+                )
+                return {
+                    "ok": True,
+                    "noop": True,
+                    "tx_id": tx_id,
+                    "status": "already_rolled_back",
+                    "reason": reason,
+                }
+
+        target_home = Path(meta.get("home") or str(default_octopus_home())).resolve()
+        if not (snapshot_dir / "manifest.json").is_file():
+            return {"ok": False, "tx_id": tx_id, "error": f"snapshot missing: {snapshot_dir}"}
+
+        effective_no_restart = bool(no_restart) or (is_active and bool(meta.get("no_restart")))
+        effective_no_alert = bool(no_alert) or (is_active and bool(meta.get("no_alert")))
+
+        # 1. Disarm timer if active.
+        disarm_info: dict[str, Any] | None = None
+        if meta.get("timer_armed") and meta.get("timer_unit"):
+            disarm_info = self._disarm_timer(meta["timer_unit"])
+
+        # 2. Capture broken declarative state for postmortem under failed/<tx_id>/.
+        failed_backup_dir = self.failed_dir / tx_id
+        if failed_backup_dir.exists():
+            stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+            failed_backup_dir = self.failed_dir / f"{tx_id}-{stamp}"
+
+        failed_capture_error: str | None = None
+        failed_stats: dict[str, Any] | None = None
+        try:
+            failed_manifest = create_snapshot(
+                home=target_home,
+                snapshot_dir=failed_backup_dir,
+                prev_snapshot_dir=snapshot_dir,
+                tx_id=tx_id,
+                reason=f"pre_rollback:{reason}",
+                kind="failed_postmortem",
+            )
+            failed_stats = failed_manifest.get("stats")
+        except Exception as exc:
+            failed_capture_error = str(exc)
+
+        # 3. Restore declarative files atomically from snapshot.
+        try:
+            restore_stats = restore_snapshot(home=target_home, snapshot_dir=snapshot_dir)
+        except Exception as exc:
+            self._log_history(
+                "rollback_failed",
+                {"tx_id": tx_id, "home": str(target_home), "reason": reason, "error": str(exc)},
+            )
+            return {
+                "ok": False,
+                "tx_id": tx_id,
+                "home": str(target_home),
+                "reason": reason,
+                "error": f"restore failed: {exc}",
+                "failed_backup_dir": str(failed_backup_dir),
+            }
+
+        # 4. Restart octopus.service if needed and allowed.
+        restart_info: dict[str, Any] = {"restarted": False, "skipped": None}
+        is_default_home = target_home == default_octopus_home().resolve()
+        if effective_no_restart:
+            restart_info["skipped"] = "no_restart_flag"
+        elif not is_default_home:
+            restart_info["skipped"] = "non_default_home"
+        else:
+            pre_status = self._status(target_home, octopus_bin=self.octopus_bin)
+            mutated = any(
+                restore_stats.get(k, 0) > 0
+                for k in ("restored_files", "restored_symlinks", "removed_files", "removed_dirs")
+            )
+            if mutated or not pre_status.get("ok"):
+                restart_info = self._restart(
+                    home=target_home,
+                    octopus_bin=self.octopus_bin,
+                    wait_timeout=DEFAULT_RESTART_WAIT_SECONDS,
+                )
+            else:
+                restart_info["skipped"] = "already_ready_and_unchanged"
+
+        # 5. Post-rollback checks: declarative JSON + doctor + status.
+        post_json = check_declarative_json(target_home)
+        post_doctor = self._doctor(target_home, octopus_bin=self.octopus_bin)
+        post_status = self._status(target_home, octopus_bin=self.octopus_bin)
+
+        # 6. Update transaction state.
+        rolled_back_at = iso_utc()
+        if is_active:
+            completed_record = {
+                **meta,
+                "status": "rolled_back",
+                "rolled_back_at": rolled_back_at,
+                "rollback_reason": reason,
+                "failed_backup_dir": str(failed_backup_dir),
+            }
+            atomic_write_json(self._completed_tx_path(tx_id), completed_record, mode=0o600)
+            self._active_tx_path(tx_id).unlink(missing_ok=True)
+
+        # 7. Zero-token Telegram alert.
+        alert_info: dict[str, Any] = {"sent": False, "skipped": None}
+        if effective_no_alert:
+            alert_info["skipped"] = "no_alert_flag"
+        else:
+            host = socket.gethostname()
+            doc_str = "PASS" if post_doctor.get("ok") else f"FAIL ({post_doctor.get('reason')})"
+            st_str = "READY" if post_status.get("ok") else f"NOT_READY ({post_status.get('reason')})"
+            msg = (
+                f"[octopus-guard] ROLLBACK on {host}\n"
+                f"tx: {tx_id}\n"
+                f"reason: {reason}\n"
+                f"restored_files: {restore_stats['restored_files']}, removed_files: {restore_stats['removed_files']}\n"
+                f"restarted: {restart_info.get('restarted')}\n"
+                f"post-doctor: {doc_str}\n"
+                f"post-status: {st_str}\n"
+                f"postmortem: {failed_backup_dir}"
+            )
+            alert_info = self._alert(home=target_home, message=msg)
+
+        # Determine overall ok:
+        # - Declarative restore and JSON check must succeed.
+        # - Doctor must pass.
+        # - Status must pass unless --no-restart / non-default home (where no daemon runs).
+        status_required = is_default_home and not effective_no_restart
+        overall_ok = (
+            bool(post_json.get("ok"))
+            and bool(post_doctor.get("ok"))
+            and (bool(post_status.get("ok")) if status_required else True)
+            and (not restart_info.get("error"))
+        )
+
+        self._log_history(
+            "rollback",
+            {
+                "tx_id": tx_id,
+                "home": str(target_home),
+                "reason": reason,
+                "ok": overall_ok,
+                "rolled_back_at": rolled_back_at,
+                "failed_backup_dir": str(failed_backup_dir),
+                "failed_capture_error": failed_capture_error,
+                "restore_stats": restore_stats,
+                "restarted": restart_info.get("restarted"),
+                "post_doctor_ok": post_doctor.get("ok"),
+                "post_status_ok": post_status.get("ok"),
+                "alert_sent": alert_info.get("sent"),
+            },
+        )
+
+        return {
+            "ok": overall_ok,
+            "noop": False,
+            "tx_id": tx_id,
+            "status": "rolled_back",
+            "home": str(target_home),
+            "reason": reason,
+            "rolled_back_at": rolled_back_at,
+            "snapshot_dir": str(snapshot_dir),
+            "failed_backup_dir": str(failed_backup_dir),
+            "failed_stats": failed_stats,
+            "failed_capture_error": failed_capture_error,
+            "timer_disarmed": disarm_info,
+            "restore": restore_stats,
+            "restart": restart_info,
+            "post_checks": {
+                "declarative_json": post_json,
+                "doctor": post_doctor,
+                "status": post_status,
+            },
+            "alert": alert_info,
+        }
+
+    # ------------------------------------------------------------------
+    # status
+    # ------------------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        self.ensure_layout()
+        active_txs = self._load_active_txs()
+        enriched_active: list[dict[str, Any]] = []
+        for tx in active_txs:
+            entry = dict(tx)
+            if tx.get("timer_unit"):
+                entry["timer_status"] = self._unit_status(tx["timer_unit"])
+            enriched_active.append(entry)
+
+        lkg = self._load_lkg()
+        snaps = list_snapshots(self.snapshots_dir)
+        hc_timer = self._healthcheck_timer_status()
+        hc_state: dict[str, Any] | None = None
+        if self.healthcheck_state_path.is_file():
+            try:
+                hc_state = read_json(self.healthcheck_state_path)
+            except Exception:
+                hc_state = None
+
+        return {
+            "ok": True,
+            "state_dir": str(self.state_dir),
+            "active_transactions": enriched_active,
+            "last_known_good": lkg,
+            "snapshot_count": len(snaps),
+            "latest_snapshot": snaps[0] if snaps else None,
+            "healthcheck_timer": hc_timer,
+            "healthcheck_state": hc_state,
+        }
+
+    # ------------------------------------------------------------------
+    # healthcheck
+    # ------------------------------------------------------------------
+    def healthcheck(
+        self,
+        home: Path | None = None,
+        no_alert: bool = False,
+        fail_threshold: int = DEFAULT_HEALTHCHECK_FAIL_THRESHOLD,
+        alert_cooldown_sec: int = DEFAULT_ALERT_COOLDOWN_SECONDS,
+    ) -> dict[str, Any]:
+        target_home = (home or default_octopus_home()).expanduser().resolve()
+
+        with self._locked(self.healthcheck_lock_path):
+            now = utc_now()
+            now_iso = iso_utc(now)
+
+            prev_state: dict[str, Any] = {
+                "consecutive_failures": 0,
+                "incident_active": False,
+                "last_checked_at": None,
+                "last_ok_at": None,
+                "last_failure_at": None,
+                "last_failure_summary": None,
+                "last_alert_at": None,
+                "alert_count": 0,
+            }
+            if self.healthcheck_state_path.is_file():
+                try:
+                    loaded = read_json(self.healthcheck_state_path)
+                    if isinstance(loaded, dict):
+                        prev_state.update(loaded)
+                except Exception:
+                    pass
+
+            json_gate = check_declarative_json(target_home)
+            status_gate = self._status(target_home, octopus_bin=self.octopus_bin)
+            doctor_gate = self._doctor(target_home, octopus_bin=self.octopus_bin)
+
+            gates = {
+                "declarative_json": json_gate,
+                "status": status_gate,
+                "doctor": doctor_gate,
+            }
+            failed_gates = [name for name, g in gates.items() if not g.get("ok")]
+            healthy = len(failed_gates) == 0
+
+            active_txs = self._load_active_txs()
+            active_tx_ids = [tx["tx_id"] for tx in active_txs if tx.get("tx_id")]
+
+            state = dict(prev_state)
+            state["last_checked_at"] = now_iso
+            alert_info: dict[str, Any] = {"sent": False, "type": None, "skipped": None}
+
+            if healthy:
+                was_incident = bool(prev_state.get("incident_active"))
+                prev_failures = int(prev_state.get("consecutive_failures", 0))
+                state["consecutive_failures"] = 0
+                state["incident_active"] = False
+                state["last_ok_at"] = now_iso
+                state["last_failure_summary"] = None
+
+                if was_incident:
+                    if no_alert:
+                        alert_info = {"sent": False, "type": "recovery", "skipped": "no_alert_flag"}
+                    else:
+                        host = socket.gethostname()
+                        msg = (
+                            f"[octopus-healthcheck] RECOVERED on {host}\n"
+                            f"Octopus status & doctor are healthy again "
+                            f"(after {prev_failures} consecutive failure(s))."
+                        )
+                        res = self._alert(home=target_home, message=msg)
+                        alert_info = {"type": "recovery", **res}
+            else:
+                failures = int(prev_state.get("consecutive_failures", 0)) + 1
+                reasons = []
+                for gname in failed_gates:
+                    g = gates[gname]
+                    reasons.append(f"{gname}: {g.get('reason') or g.get('errors') or 'failed'}")
+                summary = "; ".join(reasons)
+
+                state["consecutive_failures"] = failures
+                state["last_failure_at"] = now_iso
+                state["last_failure_summary"] = summary
+
+                if active_tx_ids:
+                    alert_info = {
+                        "sent": False,
+                        "type": "incident",
+                        "skipped": f"active_transaction:{','.join(active_tx_ids)}",
+                    }
+                elif failures < fail_threshold:
+                    alert_info = {
+                        "sent": False,
+                        "type": "incident",
+                        "skipped": f"below_threshold:{failures}/{fail_threshold}",
+                    }
+                else:
+                    last_alert_dt = parse_iso_utc(prev_state.get("last_alert_at"))
+                    in_cooldown = (
+                        last_alert_dt is not None
+                        and (now - last_alert_dt).total_seconds() < alert_cooldown_sec
+                    )
+                    if in_cooldown:
+                        alert_info = {
+                            "sent": False,
+                            "type": "incident",
+                            "skipped": "rate_limited",
+                        }
+                    elif no_alert:
+                        state["incident_active"] = True
+                        alert_info = {
+                            "sent": False,
+                            "type": "incident",
+                            "skipped": "no_alert_flag",
+                        }
+                    else:
+                        host = socket.gethostname()
+                        msg = (
+                            f"[octopus-healthcheck] ALERT on {host}\n"
+                            f"consecutive_failures: {failures}\n"
+                            f"failed_gates: {', '.join(failed_gates)}\n"
+                            f"reason: {summary}\n"
+                            f"recovery: octopus-guard rollback latest"
+                        )
+                        res = self._alert(home=target_home, message=msg)
+                        alert_info = {"type": "incident", **res}
+                        state["incident_active"] = True
+                        if res.get("sent"):
+                            state["last_alert_at"] = now_iso
+                            state["alert_count"] = int(prev_state.get("alert_count", 0)) + 1
+
+            atomic_write_json(self.healthcheck_state_path, state, mode=0o600)
+            self._log_history(
+                "healthcheck",
+                {
+                    "home": str(target_home),
+                    "ok": healthy,
+                    "failed_gates": failed_gates,
+                    "consecutive_failures": state["consecutive_failures"],
+                    "incident_active": state["incident_active"],
+                    "active_txs": active_tx_ids,
+                    "alert_type": alert_info.get("type"),
+                    "alert_sent": alert_info.get("sent"),
+                    "alert_skipped": alert_info.get("skipped"),
+                },
+            )
+
+            return {
+                "ok": healthy,
+                "home": str(target_home),
+                "failed_gates": failed_gates,
+                "gates": gates,
+                "active_transactions": active_tx_ids,
+                "state": state,
+                "alert": alert_info,
+            }
