@@ -1,7 +1,12 @@
 """Fail-closed coverage for the package gate's runtime memory exception."""
 import json
 
-import pytest
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
 
 from octopus_guard.gates import check_packages
 
@@ -20,8 +25,7 @@ def write(path, data):
     path.chmod(0o600)
 
 
-@pytest.fixture
-def setup(tmp_path, monkeypatch):
+def fixture(tmp_path):
     owner = tmp_path / "registry/artifact" / OWNER
     receipt = tmp_path / f"client/package-state/receipts/{PACKAGE}.json"
     note = dict(schema_version=1, id=IDENTITY, selection={}, scope={"ee_ids": ["ee_example"]},
@@ -45,28 +49,29 @@ def setup(tmp_path, monkeypatch):
                   packages=[dict(id=PACKAGE, receipt_state="valid", files=[row], issues=[]),
                             dict(id="world_telegram", receipt_state="valid", files=[], issues=[])])
     result = dict(returncode=1, data=report, parse_error=None, stderr="", duration_ms=1)
-    monkeypatch.setattr("octopus_guard.gates._run_json_command", lambda *a, **kw: result)
     return tmp_path, owner, receipt, report, result
 
 
-def test_all_supported_modified_memory(setup):
+def all_supported_modified_memory(setup):
     root, _, _, report, _ = setup
     rows = report["packages"][0]["files"]
     rows.extend({**rows[0], "path": path} for path in (CORRECTION, USAGE))
-    result = check_packages(root, octopus_bin="/bin/false")
+    result = check(root, setup[-1])
     assert result["ok"] and not result["data"]["ok"] and result["returncode"] == 1
     assert [r["path"] for r in result["ignored_runtime_memory_files"]] == [NOTE, CORRECTION, USAGE]
 
 
-@pytest.mark.parametrize("case", [
+CASES = [
     "descriptor", "shipped_framework", "shipped_memory", "custom", "other_package",
     "other_owner", "wrong_kind", "bad_json", "bad_schema", "wrong_id", "unexpected_selection",
     "top_issues", "package_issues", "transfer", "invalid_receipt_state", "no_receipt",
     "broken_receipt", "no_source_files", "empty_source_files", "symlink", "parent_symlink",
     "receipt_symlink", "missing", "missing_reason", "mode_changed", "unexpected_exit",
     "traversal", "invalid_usage_date", "wrong_correction_path", "duplicate_receipt_key",
-])
-def test_memory_gate_rejects_mixed_or_unproven_drift(setup, case):
+]
+
+
+def rejects_mixed_or_unproven_drift(setup, case):
     root, owner, receipt, report, command = setup
     pkg, other = report["packages"]
     row = pkg["files"][0]
@@ -142,11 +147,11 @@ def test_memory_gate_rejects_mixed_or_unproven_drift(setup, case):
         receipt.write_text('{"schema":"bogus",' + receipt.read_text()[1:])
     else:
         raise AssertionError(case)
-    result = check_packages(root, octopus_bin="/bin/false")
+    result = check(root, setup[-1])
     assert not result["ok"] and "ignored_runtime_memory_files" not in result
 
 
-def test_paired_gc_gate_diagnostics_json(tmp_path, monkeypatch, capsys):
+def paired_gc_gate_diagnostics_json(tmp_path):
     from octopus_guard.cli import main
     from octopus_guard.paired import Paired, require_gates
 
@@ -155,9 +160,31 @@ def test_paired_gc_gate_diagnostics_json(tmp_path, monkeypatch, capsys):
                        "gates": {"packages": {"reason": "drift outside existing runtime memory JSON"}}},
                       "target health gates failed")
 
-    monkeypatch.setattr(Paired, "gc", gc_failure)
-    assert main(["paired-gc", "pair-" + "f" * 20, "--json", "--state-dir", str(tmp_path)]) == 1
-    result = json.loads(capsys.readouterr().out)
+    out = io.StringIO()
+    with patch.object(Paired, "gc", gc_failure), redirect_stdout(out):
+        assert main(["paired-gc", "pair-" + "f" * 20, "--json", "--state-dir", str(tmp_path)]) == 1
+    result = json.loads(out.getvalue())
     assert result["failed_gates"] == ["packages"]
     assert result["gate_reasons"] == {"packages": "drift outside existing runtime memory JSON"}
     assert "packages" in result["error"]
+
+
+
+def check(root, command):
+    with patch("octopus_guard.gates._run_json_command", return_value=command):
+        return check_packages(root, octopus_bin="/bin/false")
+
+
+class TestRuntimeMemoryGate(unittest.TestCase):
+    def test_all_supported_modified_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            all_supported_modified_memory(fixture(Path(tmp)))
+
+    def test_rejects_mixed_or_unproven_drift(self):
+        for case in CASES:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                rejects_mixed_or_unproven_drift(fixture(Path(tmp)), case)
+
+    def test_paired_gc_gate_diagnostics_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paired_gc_gate_diagnostics_json(Path(tmp))
