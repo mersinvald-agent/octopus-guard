@@ -62,6 +62,45 @@ class TestOctopusGuard(unittest.TestCase):
             verify_fn=verify_fn,
         )
 
+    def test_new_scoped_registry_directories_with_publication_locks_are_pruned(self) -> None:
+        for scoped in (True, False):
+            with self.subTest(scoped=scoped), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = build_fake_home(root)
+                guard = self._make_guard(root, write_fake_octopus_cli(root / "fake-octopus"),
+                                         [], [], [], [])
+                targets = ("registry/interface/new_iface", "registry/tool/new_tool",
+                           "registry/artifact/new_artifact")
+                keep = []
+                for kind in ("interface", "tool", "artifact"):
+                    lock = home / f"registry/{kind}/.octopus-publication/anchor.lock"
+                    lock.parent.mkdir(parents=True)
+                    lock.write_bytes(b"before")
+                    keep.append(lock)
+                tx = guard.begin(home=home, scopes=targets if scoped else (),
+                                 no_alert=True)["tx_id"]
+                for lock in keep:
+                    lock.write_bytes(b"live")
+                    lock.with_name("new.lock").touch()
+                for target, kind in zip(targets, ("interface", "tool", "artifact")):
+                    path = home / target
+                    locks = path / ".octopus-publication"
+                    locks.mkdir(parents=True)
+                    (path / (kind + ".json")).write_text("{}")
+                    (locks / "abc.lock").touch()
+                    (locks / "alias").symlink_to(home / "ledger", target_is_directory=True)
+                logs = home / "ledger" / "movements.jsonl"
+                before = logs.read_bytes()
+                rb = guard.rollback(tx, reason="reconcile_expired", no_restart=True)
+                self.assertTrue(rb["post_rollback_healthy"], rb)
+                self.assertGreaterEqual(rb["restore"]["removed_dirs"], 3)
+                for target in targets:
+                    self.assertFalse((home / target).exists())
+                for lock in keep:
+                    self.assertEqual(lock.read_bytes(), b"live")
+                    self.assertTrue(lock.with_name("new.lock").exists())
+                self.assertEqual(logs.read_bytes(), before)
+
     def test_ttl_rollback_preserves_new_live_run_state_and_postmortem(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

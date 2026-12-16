@@ -468,14 +468,18 @@ def restore_snapshot(
     """Atomically sync declarative state in `home` back to `snapshot_dir`.
 
     - Never touches `ledger/`, `app-server-control/`, `client/logs/`, `state/runtime-instance/`,
-      or transient lock/socket files.
+      or publication bookkeeping in existing directories.
+    - Preserves transient files in existing directories, but removes the entire
+      subtree of a new in-scope directory unless it contains protected live runs.
     - Removes extraneous files/directories added inside declarative roots after snapshot time.
     - Restores `interfaces/*/environment.json` with strict `0600` permissions.
     """
     scopes = normalize_scopes(scopes)
 
     def selected(rel: str) -> bool:
-        return not scopes or any(rel == scope or rel.startswith(scope + "/") for scope in scopes)
+        # Publication bookkeeping in a pre-existing tree is not configuration.
+        return (".octopus-publication" not in PurePosixPath(rel).parts
+                and (not scopes or any(rel == scope or rel.startswith(scope + "/") for scope in scopes)))
 
     def protected(rel: str) -> bool:
         return _live_run(rel) and not include_live_runs and rel not in scopes
@@ -591,12 +595,16 @@ def restore_snapshot(
         for dirpath, dirnames, filenames in os.walk(root_dst, followlinks=False):
             dp = Path(dirpath)
             rel_dir = dp.relative_to(home).as_posix()
-            dirnames[:] = [
+            candidates = [
                 name for name in dirnames if not is_excluded_rel(f"{rel_dir}/{name}")
+                and name != ".octopus-publication"
                 and (selected(f"{rel_dir}/{name}")
                      or any(scope.startswith(f"{rel_dir}/{name}/") for scope in scopes))
             ]
-            walked.append((dp, rel_dir, list(dirnames), filenames))
+            # Even a malformed run path that is now a directory must stay
+            # untouched when protected by the live-run default.
+            dirnames[:] = [name for name in candidates if not protected(f"{rel_dir}/{name}")]
+            walked.append((dp, rel_dir, candidates, filenames))
 
         for dp, rel_dir, dirnames, filenames in reversed(walked):
             for fname in filenames:
@@ -642,9 +650,23 @@ def restore_snapshot(
                         cpath.rmdir()
                         removed_dirs += 1
                     except OSError as exc:
-                        # Directory may still contain excluded transient files (e.g. .lock); leave safely.
-                        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                        if exc.errno == errno.ENOENT:
+                            continue
+                        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                             raise
+                        if any(path.startswith(child_rel + "/") for path in skipped_live_runs):
+                            continue
+                        # This entire subtree is new and in scope. Its remaining
+                        # transient files must not keep a descriptor-less registry
+                        # entry alive. rmtree does not follow descendant symlinks.
+                        extra_dirs = 1
+                        extra_files = 0
+                        for directory, names, files in os.walk(cpath, followlinks=False):
+                            extra_dirs += sum(not (Path(directory) / name).is_symlink() for name in names)
+                            extra_files += len(files) + sum((Path(directory) / name).is_symlink() for name in names)
+                        shutil.rmtree(cpath)
+                        removed_dirs += extra_dirs
+                        removed_files += extra_files
 
     # 4. Prune extraneous interfaces/*/environment.json (only environment.json, never interface data).
     interfaces_dir = home / "interfaces"
