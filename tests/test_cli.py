@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.helpers import build_fake_home, write_fake_octopus_cli
 
@@ -95,18 +97,22 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(p_rb_noop.returncode, 0, p_rb_noop.stderr)
             self.assertTrue(json.loads(p_rb_noop.stdout)["noop"])
 
-            # healthcheck
-            p_hc = self._run_cli(
-                "healthcheck",
-                "--home",
-                str(home),
-                "--state-dir",
-                str(state_dir),
-                "--octopus-bin",
-                str(fake_cli),
-                "--no-alert",
-                "--json",
-            )
+            # Model an active service without depending on the CI runner's user manager.
+            fake_systemctl = root / "systemctl"
+            fake_systemctl.write_text("#!/bin/sh\nprintf 'ActiveState=active\\nMainPID=42\\n'\n")
+            fake_systemctl.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": f"{root}:{os.environ.get('PATH', '')}"}):
+                p_hc = self._run_cli(
+                    "healthcheck",
+                    "--home",
+                    str(home),
+                    "--state-dir",
+                    str(state_dir),
+                    "--octopus-bin",
+                    str(fake_cli),
+                    "--no-alert",
+                    "--json",
+                )
             self.assertEqual(p_hc.returncode, 0, p_hc.stderr)
             self.assertTrue(json.loads(p_hc.stdout)["ok"])
 

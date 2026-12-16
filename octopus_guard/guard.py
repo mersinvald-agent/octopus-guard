@@ -638,6 +638,7 @@ class OctopusGuard:
                 }
 
         target_home = Path(meta.get("home") or str(default_octopus_home())).resolve()
+        rollback_bin = meta.get("octopus_bin") or self.octopus_bin
         if not (snapshot_dir / "manifest.json").is_file():
             return {"ok": False, "tx_id": tx_id, "error": f"snapshot missing: {snapshot_dir}"}
 
@@ -711,7 +712,7 @@ class OctopusGuard:
         elif not is_default_home:
             restart_info["skipped"] = "non_default_home"
         else:
-            pre_status = checked(self._status, target_home, octopus_bin=self.octopus_bin, timeout=15)
+            pre_status = checked(self._status, target_home, octopus_bin=rollback_bin, timeout=15)
             mutated = any(
                 restore_stats.get(k, 0) > 0
                 for k in ("restored_files", "restored_symlinks", "removed_files", "removed_dirs")
@@ -719,7 +720,7 @@ class OctopusGuard:
             if mutated or not pre_status.get("ok"):
                 restart_info = checked(self._restart,
                     home=target_home,
-                    octopus_bin=self.octopus_bin,
+                    octopus_bin=rollback_bin,
                     wait_timeout=DEFAULT_RESTART_WAIT_SECONDS,
                 )
             else:
@@ -727,8 +728,8 @@ class OctopusGuard:
 
         # 5. Post-rollback checks: declarative JSON + doctor + status.
         post_json = checked(check_declarative_json, target_home)
-        post_doctor = checked(self._doctor, target_home, octopus_bin=self.octopus_bin, timeout=20)
-        post_status = checked(self._status, target_home, octopus_bin=self.octopus_bin, timeout=15)
+        post_doctor = checked(self._doctor, target_home, octopus_bin=rollback_bin, timeout=20)
+        post_status = checked(self._status, target_home, octopus_bin=rollback_bin, timeout=15)
 
         post_rollback_healthy = all(g.get("ok") for g in (post_json, post_doctor, post_status))
 
