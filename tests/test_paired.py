@@ -59,3 +59,143 @@ class TestPairedGuard(unittest.TestCase):
             self.assertFalse(g.rollback("latest")["ok"])
             atomic_write_json(journal, {"phase": "rolled_back", "pair_id": "pair-fixture"})
             self.assertTrue(g.begin(home=home, no_timer=True)["ok"])
+
+
+class TestPairedCompatibility(unittest.TestCase):
+    def test_wrapper_pins_and_matches_exact_systemd_command(self):
+        from hashlib import sha256
+        from octopus_guard.paired import verify_wrapper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wrapper = base / "wrapper"
+            live = base / "install"
+            home = base / ".octopus"
+            good = f'#!/bin/sh\nexec env HOME="{base}" "{live}/octopus" up --foreground\n'
+            def prepare(body, sudo):
+                wrapper.write_text(body)
+                return {"path": str(wrapper), "sha256": sha256(wrapper.read_bytes()).hexdigest(),
+                        "via_sudo": sudo}
+            def command(exe, argv):
+                return f"{{ path={exe} ; argv[]={argv} ; ignore_errors=no ; pid=0 ; }}"
+            direct = command(wrapper, wrapper)
+            sudo = command("/usr/bin/sudo", f"/usr/bin/sudo -n {wrapper}")
+            pinned = prepare(good, True)
+            verify_wrapper(pinned, live, home, sudo)
+            verify_wrapper({**pinned, "via_sudo": False}, live, home, direct)
+            explicit = base / "custom-home"
+            verify_wrapper(prepare(f'exec "{live}/octopus" up --home "{explicit}"\n', False),
+                           live, explicit, direct)
+            pin = prepare(good, True)
+            for text in (sudo.replace(" -n ", " "), sudo.replace(str(wrapper), str(wrapper) + "-other"),
+                         sudo.replace("path=/usr/bin/sudo", "path=/bin/sudo"),
+                         sudo + " ; " + direct):
+                with self.subTest(command=text), self.assertRaisesRegex(GuardError, "ExecStart"):
+                    verify_wrapper(pin, live, home, text)
+            wrapper.write_text(good + "# modified\n")
+            with self.assertRaisesRegex(GuardError, "SHA-256"):
+                verify_wrapper(pin, live, home, sudo)
+            for body in (good.replace("/octopus\"", "/octopus-other\""),
+                         f"# {live}/octopus\nexec env HOME={base} /bin/true\n"):
+                with self.subTest(body=body), self.assertRaisesRegex(GuardError, "target Octopus"):
+                    verify_wrapper(prepare(body, True), live, home, sudo)
+            with self.assertRaisesRegex(GuardError, "target Home"):
+                verify_wrapper(prepare(good, True), live, explicit, sudo)
+            with self.assertRaisesRegex(GuardError, "target Home"):
+                verify_wrapper(prepare(good.replace(f'HOME="{base}"', f'HOME="{base}/other"'), True),
+                               live, home, sudo)
+            link = base / "link"
+            link.symlink_to(wrapper)
+            with self.assertRaisesRegex(GuardError, "non-symlink"):
+                verify_wrapper({**prepare(good, True), "path": str(link)}, live, home, sudo)
+
+    def test_skipped_exact_match_and_default_deny(self):
+        from octopus_guard.paired import verify_skipped
+
+        expected = [{"id": "other", "action": "repair"}, {"id": "chat", "action": "repair_with_client_restart"}]
+        actual = [{**item, "error": ""} for item in reversed(expected)]
+        p = {"packages": ["selected"], "expected_skipped": expected}
+        verify_skipped(p, {"skipped": actual})
+        verify_skipped({"packages": ["selected"]}, {"skipped": []})
+        for bad in ([], actual[:1], actual + [{"id": "new", "action": "repair"}],
+                    [{"id": "chat", "action": "repair"}, actual[1]], [*actual, actual[0]]):
+            with self.subTest(skipped=bad), self.assertRaises(GuardError):
+                verify_skipped(p, {"skipped": bad})
+        for bad in ({"id": "other", "action": "review_local_changes"},
+                    {"id": "selected", "action": "repair"}, {"id": "bad/name", "action": "repair"}):
+            with self.subTest(expected=bad), self.assertRaises(GuardError):
+                verify_skipped({"packages": ["selected"], "expected_skipped": [bad]}, {"skipped": [bad]})
+        with self.assertRaises(GuardError):
+            verify_skipped({"packages": ["selected"]}, {"skipped": actual})
+
+    def test_ready_timeout_validation_and_wait_window(self):
+        from unittest.mock import patch
+        from octopus_guard.config import systemd_env
+        from octopus_guard.paired import Paired
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in ("home", "install", "bundles"):
+                (base / name).mkdir()
+            p = {"home": str(base / "home"), "install": str(base / "install"),
+                 "bundles": str(base / "bundles"), "a": "A", "b": "B",
+                 "unit": "octopus-guard-test-option.service",
+                 "unit_dir": str(Path(systemd_env()["XDG_RUNTIME_DIR"]) / "systemd/user"),
+                 "packages": ["selected"], "scope": ["client/package-state/receipts/selected.json"],
+                 "node": str(Path("/bin/true")), "package_status_sha256": "0" * 64,
+                 "preflight_cmd": "true", "smoke_cmd": "true"}
+            paired = Paired(base / "guard")
+            self.assertEqual(paired.validate_plan(p)["ready_timeout"], 75)
+            for limit in (30, 120, 300):
+                self.assertEqual(paired.validate_plan({**p, "ready_timeout": limit})["ready_timeout"], limit)
+            for bad in (29, 301, True, "120", 75.5, None):
+                with self.subTest(value=bad), self.assertRaisesRegex(GuardError, "ready_timeout"):
+                    paired.validate_plan({**p, "ready_timeout": bad})
+            clock = [100]
+            def fake_status(*args, **kwargs):
+                if clock[0] == 100:
+                    clock[0] = 180
+                    return {"ok": False}
+                return {"ok": True}
+            checked = {"plan": paired.validate_plan({**p, "ready_timeout": 120}), "deadline": 250}
+            with patch("octopus_guard.paired.time.time", side_effect=lambda: clock[0]), \
+                 patch("octopus_guard.paired.time.sleep"), \
+                 patch.object(paired, "unit_status", return_value={"ActiveState": "active"}), \
+                 patch("octopus_guard.paired.check_status", side_effect=fake_status) as status:
+                paired.wait_ready(checked, forward=True)
+                self.assertEqual(status.call_count, 2)
+                self.assertEqual(status.call_args.kwargs["extra_env"]["OCTOPUS_NODE"], checked["plan"]["node"])
+                clock[0] = 100
+                with self.assertRaisesRegex(GuardError, "readiness"):
+                    paired.wait_ready({**checked, "deadline": 160}, forward=True)
+
+    def test_node_path_propagated_to_real_gate_and_site_subprocesses(self):
+        from unittest.mock import patch
+        import os
+        from octopus_guard.gates import run_verify
+        from octopus_guard.paired import Paired, node_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = build_fake_home(base)
+            node = base / "nodes/node"
+            node.parent.mkdir()
+            node.write_text("#!/bin/sh\nprintf paired-node")
+            node.chmod(0o700)
+            launcher = base / "install/octopus"
+            launcher.parent.mkdir()
+            check = (f'test "$OCTOPUS_NODE" = "{node}" && '
+                     f'test "$(command -v node)" = "{node}" && '
+                     'test "$(node)" = paired-node')
+            launcher.write_text("#!/bin/sh\n" + check + " || exit 91\n" +
+                                'printf \'{"ok":true,"ready":true,"runtimeReady":true,'
+                                '"clientReady":true,"interfaceFailures":[]}\'\n')
+            launcher.chmod(0o700)
+            p = {"node": str(node), "home": str(home), "install": str(launcher.parent),
+                 "smoke_cmd": check}
+            paired = Paired(base / "guard")
+            with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "OCTOPUS_NODE": "/no-node"}, clear=True):
+                result = run_verify(home, str(launcher), smoke_cmd=check, extra_env=node_env(p))
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(all(g["ok"] for g in result["gates"].values()))
+                paired.site_check(p, "smoke_cmd")

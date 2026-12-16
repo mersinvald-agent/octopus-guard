@@ -164,11 +164,18 @@ Plan fields:
 | --- | --- |
 | `home`, `install`, `bundles` | Disjoint canonical absolute paths. A and B are complete verified `binary-snapshot` tags in `bundles`, with a standalone Linux Octopus launcher. |
 | `a`, `b` | Distinct tags; the actual current install must match A's full inventory, modes and bytes. Candidate B supplies the reviewed `safe-self-update.cjs`. |
-| `unit`, `unit_dir` | Target systemd user service with `ExecStart` naming the exact install's `octopus` and explicit Home. Use `$HOME/.config/systemd/user` (shared default guard state) for persistent units, or `$XDG_RUNTIME_DIR/systemd/user` with a disposable `octopus-guard-test-*.service` for a rehearsal. |
+| `unit`, `unit_dir` | Target systemd user service. Unless `exec_wrapper` is set, `ExecStart` must name the exact install's `octopus` and explicit Home. Use `$HOME/.config/systemd/user` (shared default guard state) for persistent units, or `$XDG_RUNTIME_DIR/systemd/user` with a disposable `octopus-guard-test-*.service` for a rehearsal. |
 | `packages`, `scope` | Exact package IDs plus every old and new `registry/<kind>/<owner>` and `client/package-state/receipts/<id>.json` scope. The coordinator checks owners against Candidate B's package source and installed receipts. Broad scopes, `state/runs` and `ledger` are not accepted. |
-| `package_status_sha256` | SHA-256 of the reviewed Candidate B `packages status --json` result, canonicalized as UTF-8 `json.dumps(doc, sort_keys=True, separators=(",", ":"))` (Python defaults, no newline). The coordinator repeats the status/dry-run and rejects baseline drift, skipped operations or a repair set differing from the plan. |
+| `package_status_sha256` | SHA-256 of the reviewed Candidate B `packages status --json` result, canonicalized as UTF-8 `json.dumps(doc, sort_keys=True, separators=(",", ":"))` (Python defaults, no newline). The coordinator repeats the status/dry-run and rejects baseline drift, unexpected skipped operations or a repair set differing from the plan. |
 | `preflight_cmd`, `smoke_cmd` | Trusted shell checks without embedded credentials. They receive `OCTOPUS_HOME` and the explicit `OCTOPUS_BIN`. Preflight must prove drain, ingress/other writers fenced, and any host-specific prerequisites; it is run twice. Smoke must verify the actual upgraded client/model/tool routes as appropriate, not just process liveness. Both must return zero. |
 | `immutable`, `node`, `ttl` | Optional Home-relative non-secret file SHA-256 map, Node executable outside the install, and forward deadline (seconds, default 900). GNU `timeout` is required. |
+| `exec_wrapper` | Optional object with `path`, `sha256`, and boolean `via_sudo`. The canonical regular file is digest-pinned and must reference the exact Octopus binary and Home (or `HOME=/parent` for `/parent/.octopus`). The user-unit command must be exactly the wrapper, or exactly `/usr/bin/sudo -n <wrapper>` when declared. The coordinator only validates the existing command; it does not invoke sudo itself. |
+| `expected_skipped` | Optional exact set of `{"id":"package","action":"repair"}` records, default `[]`. Both preview and applied sync must match by ID and action; duplicates, selected packages and `review_local_changes` are refused. |
+| `ready_timeout` | Optional readiness budget in seconds (integer, 30–300, default 75). The forward wait is still bounded by the rollout deadline. |
+
+Node is passed to verification, readiness and site checks through
+`OCTOPUS_NODE` and a prepended Node directory in `PATH`, including in the
+independent watchdog's user-systemd environment.
 
 The coordinator reserves a scoped snapshot under the ordinary guard lock and
 owns recovery exclusively: the declarative transaction has a later deadline

@@ -35,10 +35,14 @@ def put(path, value, mode=0o600):
 
 
 OCTOPUS = r'''#!/usr/bin/python3
-import json,pathlib,signal,sys,time
+import json,os,pathlib,shutil,signal,sys,time
 root=pathlib.Path(__file__).resolve().parent
 home=pathlib.Path(sys.argv[sys.argv.index("--home")+1])
 gen=(root/"generation").read_text()
+if sys.argv[1]!="up":
+    node=(home/"expected-node").read_text()
+    if os.environ.get("OCTOPUS_NODE")!=node or shutil.which("node")!=node:
+        sys.exit(91)
 decl=home/"registry/interface/fixture/interface.json"
 if sys.argv[1]=="up":
     def log(event):
@@ -66,8 +70,13 @@ const id="fixture_fixture";
 module.exports.readLocalPackageSourcePackage=async()=>({members});
 module.exports.inspectLocalPackageCatalog=async({activeRegistryRoot})=>{
  const changed=JSON.parse(fs.readFileSync(path.join(activeRegistryRoot,"interface/fixture/interface.json"))).generation==="A";
- return {errors:[],packages:[{id,available:true,materialized:true,installed:true,
-  receipt_state:"valid",update_available:changed,source_digest:"B",installed_digest:changed?"A":"B",receipt_digest:"A"}]};
+ const packages=[{id,available:true,materialized:true,installed:true,receipt_state:"valid",
+  update_available:changed,source_digest:"B",installed_digest:changed?"A":"B",receipt_digest:"A"}];
+ if(fs.existsSync(path.join(path.dirname(activeRegistryRoot),"expect-skip"))){
+  packages.push({id:"deferred_fixture",available:true,materialized:true,installed:true,
+   receipt_state:"valid",update_available:true,source_digest:"B",installed_digest:"A",receipt_digest:"A"});
+ }
+ return {errors:[],packages};
 };
 module.exports.repairLocalPackages=async({activeRegistryRoot,stateRoot})=>{
  const home=path.dirname(activeRegistryRoot);
@@ -119,6 +128,9 @@ def scenario(kind, helper, runtime):
         for p, payload in sentinels.items():
             put(p, payload)
         put(home / "unit", unit)
+        put(home / "expected-node", str(node))
+        if kind == "smoke-fail":
+            put(home / "expect-skip", "")
         for gen, target in (("A", install), ("B", source_b)):
             put(target / "octopus", OCTOPUS, 0o755)
             put(target / "generation", gen)
@@ -144,8 +156,16 @@ def scenario(kind, helper, runtime):
                 "packages": [PACKAGE], "package_status_sha256": fingerprint(json.loads(preview.stdout)),
                 "preflight_cmd": "true", "smoke_cmd": smoke, "ttl": 13,
                 "immutable": {"registry/interface/pin/interface.json": hashlib.sha256(b"{}").hexdigest()}}
+        command = f"{install}/octopus up --home {home}"
+        if kind == "smoke-fail":
+            wrapper = root / "wrapper"
+            put(wrapper, f"#!/bin/sh\nexec {command}\n", 0o755)
+            plan.update(exec_wrapper={"path": str(wrapper), "sha256": hashlib.sha256(wrapper.read_bytes()).hexdigest(),
+                                      "via_sudo": False},
+                        expected_skipped=[{"id": "deferred_fixture", "action": "repair"}], ready_timeout=120)
+            command = str(wrapper)
         put(root / "plan.json", json.dumps(plan))
-        put(unit_path, f"[Service]\nExecStart={install}/octopus up --home {home}\nTimeoutStopSec=5s\n")
+        put(unit_path, f"[Service]\nExecStart={command}\nTimeoutStopSec=5s\n")
         process = None
         def get_journal():
             all_journals = list((state / "paired").glob("pair-*/journal.json"))

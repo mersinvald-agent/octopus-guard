@@ -28,6 +28,7 @@ SAFE_PATH = re.compile(r"/[a-zA-Z0-9._/+:-]+")
 UNIT = re.compile(r"[a-zA-Z0-9_.-]+\.service")
 PAIR_ID = re.compile(r"pair-[0-9a-f]{20}")
 ID = r"[a-zA-Z0-9_.-]+"
+PACKAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 SCOPE = re.compile(rf"(?:registry/{ID}/{ID}|client/package-state/receipts/{ID}\.json)")
 SHA = re.compile(r"[0-9a-f]{64}")
 HELPER = "app/scripts/safe-self-update.cjs"
@@ -44,6 +45,69 @@ def safe_path(value):
     p = Path(value)
     require(p.resolve() == p and str(p) == value, f"path must be canonical and non-symlink: {value}")
     return p
+
+
+def verify_wrapper(wrapper, install, home, command):
+    require(isinstance(wrapper, dict) and wrapper.keys() == {"path", "sha256", "via_sudo"}
+            and isinstance(wrapper["sha256"], str) and SHA.fullmatch(wrapper["sha256"])
+            and type(wrapper["via_sudo"]) is bool, "invalid exec_wrapper")
+    path = safe_path(wrapper["path"])
+    # Read and hash the same checked file descriptor. Nonblocking open also
+    # makes a non-regular file fail promptly rather than waiting on a FIFO.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode), "exec_wrapper is not a regular file")
+        data = stream.read()
+    require(hashlib.sha256(data).hexdigest() == wrapper["sha256"], "exec_wrapper SHA-256 mismatch")
+    script = data.decode("utf-8")
+    # This is a literal-reference check, not an interpreter. The reviewed
+    # digest pins the full wrapper including its shell control flow.
+    script = re.sub(r"(?m)(?:^[ \t]*|[ \t]+)#[^\n]*", "", script)
+
+    def references(literal):
+        return re.search(r"(?:^|[\s\"';=(&|])" + re.escape(str(literal)) +
+                         r"(?=$|[\s\"';)&|<>])", script) is not None
+
+    home = Path(home)
+    require(references(Path(install) / "octopus"), "exec_wrapper does not reference the target Octopus")
+    require(references(home) or (home.name == ".octopus" and (
+        references(f"HOME={home.parent}") or
+        references(f'HOME="{home.parent}"') or references(f"HOME='{home.parent}'")
+    )), "exec_wrapper does not reference the target Home")
+
+    entry = re.fullmatch(r"\{\s*path=(\S+)\s*;\s*argv\[\]=([^;{}]+)\s*;[^{}]*\}\s*", command)
+    argv = ["/usr/bin/sudo", "-n", str(path)] if wrapper["via_sudo"] else [str(path)]
+    require(entry is not None and entry[1] == argv[0] and entry[2].split() == argv,
+            "ExecStart does not match exec_wrapper")
+
+
+def skipped_pairs(entries, packages, *, plan=False):
+    require(isinstance(entries, list), "invalid skipped package list")
+    pairs = []
+    for item in entries:
+        require(isinstance(item, dict) and (not plan or item.keys() == {"id", "action"}),
+                "invalid skipped package record")
+        pkg, action = item.get("id"), item.get("action")
+        require(isinstance(pkg, str) and PACKAGE_ID.fullmatch(pkg)
+                and isinstance(action, str) and re.fullmatch(r"[a-z][a-z0-9_]*", action),
+                "invalid skipped package ID or action")
+        require(action != "review_local_changes", "local package changes cannot be skipped")
+        require(pkg not in packages, "skipped package intersects selected packages")
+        pairs.append((pkg, action))
+    require(len({pkg for pkg, _ in pairs}) == len(pairs), "duplicate skipped package ID")
+    return sorted(pairs)
+
+
+def verify_skipped(p, result):
+    expected = skipped_pairs(p.get("expected_skipped", []), p["packages"], plan=True)
+    actual = skipped_pairs(result.get("skipped"), p["packages"])
+    require(actual == expected, "unexpected skipped packages or actions")
+
+
+def node_env(p):
+    node = p["node"]
+    return {"OCTOPUS_NODE": node,
+            "PATH": str(Path(node).parent) + os.pathsep + (os.environ.get("PATH") or os.defpath)}
 
 
 def below(a, b):
@@ -245,6 +309,9 @@ class Paired:
                 "target did not stop; no restoration attempted")
 
     def start(self, j):
+        p = j["plan"]
+        if "exec_wrapper" in p:
+            self.verify_exec_start(p)
         marker = self.paths(j)[3]
         marker.unlink(missing_ok=True)
         sync_dir(marker.parent)
@@ -257,7 +324,8 @@ class Paired:
     def site_check(self, p, command, *, deadline=None):
         try:
             self.cmd(["/bin/sh", "-c", p[command]], timeout=60, deadline=deadline,
-                     extra_env={"OCTOPUS_HOME": p["home"], "OCTOPUS_BIN": str(Path(p["install"]) / "octopus")})
+                     extra_env={**node_env(p), "OCTOPUS_HOME": p["home"],
+                                "OCTOPUS_BIN": str(Path(p["install"]) / "octopus")})
         except GuardError as exc:
             raise GuardError(f"{command}: {exc}") from None
 
@@ -278,10 +346,12 @@ class Paired:
 
     def wait_ready(self, j, forward=False):
         p = j["plan"]
-        deadline = min(time.time() + 75, j["deadline"]) if forward else time.time() + 75
+        deadline = time.time() + p.get("ready_timeout", 75)
+        if forward:
+            deadline = min(deadline, j["deadline"])
         while time.time() < deadline:
             status = check_status(Path(p["home"]), str(Path(p["install"]) / "octopus"),
-                                  timeout=max(1, min(15, int(deadline - time.time()))))
+                                  timeout=max(1, min(15, int(deadline - time.time()))), extra_env=node_env(p))
             if status["ok"]:
                 return
             if self.unit_status(p["unit"]).get("ActiveState") in {"failed", "inactive"}:
@@ -314,7 +384,7 @@ class Paired:
         try:
             result = self.cmd([p["node"], j["helper"], *action, f"--install-dir={base}",
                                f"--home={p['home']}", *args, "--json"], timeout=150,
-                              deadline=j["deadline"] if forward else None)
+                              deadline=j["deadline"] if forward else None, extra_env=node_env(p))
             return json.loads(result)
         except (GuardError, ValueError) as exc:
             raise GuardError(f"{' '.join(action)}: {exc}") from None
@@ -326,7 +396,7 @@ class Paired:
     def validate_plan(self, p):
         exact = {"home", "install", "unit", "unit_dir", "bundles", "a", "b", "scope", "packages",
                  "package_status_sha256", "preflight_cmd", "smoke_cmd"}
-        optional = {"immutable", "node", "ttl"}
+        optional = {"immutable", "node", "ttl", "exec_wrapper", "expected_skipped", "ready_timeout"}
         require(isinstance(p, dict) and exact <= p.keys() <= exact | optional, "invalid paired plan fields")
         p = dict(p)
         for k in ("home", "install", "bundles", "unit_dir"):
@@ -358,6 +428,13 @@ class Paired:
                 "pinned package status digest is required")
         for cmd in ("preflight_cmd", "smoke_cmd"):
             require(isinstance(p[cmd], str) and p[cmd].strip(), "missing preflight/smoke command")
+        p["ready_timeout"] = p.get("ready_timeout", 75)
+        require(type(p["ready_timeout"]) is int and 30 <= p["ready_timeout"] <= 300,
+                "ready_timeout must be 30..300 seconds")
+        p["expected_skipped"] = [
+            {"id": pkg, "action": action}
+            for pkg, action in skipped_pairs(p.get("expected_skipped", []), packages, plan=True)
+        ]
         p["ttl"] = p.get("ttl", 900)
         require(type(p["ttl"]) is int and 5 <= p["ttl"] <= 3600, "TTL must be 5..3600 seconds")
         p["node"] = str(safe_path(str(Path(p.get("node") or shutil.which("node") or "").resolve())))
@@ -411,8 +488,8 @@ const [modulePath,library,home,...ids]=process.argv.slice(1);
                 "candidate package baseline reports drift")
         opts = ("--with-chat-client", "--only=" + ",".join(p["packages"]))
         dry = self.package_script(j, ("packages", "sync"), *opts, "--dry-run", install=install, forward=True)
-        require(dry.get("applied") is False and dry.get("skipped") == []
-                and isinstance(dry.get("repair"), list) and sorted(dry["repair"]) == sorted(p["packages"]),
+        verify_skipped(p, dry)
+        require(dry.get("applied") is False and isinstance(dry.get("repair"), list) and sorted(dry["repair"]) == sorted(p["packages"]),
                 "unexpected package sync plan")
         return opts
 
@@ -467,7 +544,7 @@ require(modulePath).recoverLocalPackageTransactions({
   libraryRoot:path.join(source,'local-packages'),
   publication:require(publisher).createPackageStoragePublisher(registry,source,home)
 }).then(()=>{},()=>{process.exitCode=1});"""
-        self.cmd([p["node"], "-e", code, candidate, publisher, source, p["home"]], timeout=120)
+        self.cmd([p["node"], "-e", code, candidate, publisher, source, p["home"]], timeout=120, extra_env=node_env(p))
         self.no_transactions(p)
 
     def rollback_locked(self, j, reason):
@@ -550,7 +627,7 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.journal(j, "rollback_restored", rollback_applied=True)
                 self.start(j)
                 self.wait_ready(j)
-                gates = run_verify(home=Path(p["home"]), octopus_bin=str(live / "octopus"))
+                gates = run_verify(home=Path(p["home"]), octopus_bin=str(live / "octopus"), extra_env=node_env(p))
                 self.journal(j, "rolled_back", rollback_applied=True, service_healthy=gates["ok"],
                              recovery_failed_gates=gates["failed_gates"])
             self.disarm(j)
@@ -572,6 +649,14 @@ require(modulePath).recoverLocalPackageTransactions({
             j = self.load(pair_id)
             return self.rollback_locked(j, "watchdog" if watchdog else "manual")
 
+    def verify_exec_start(self, p):
+        command = self.ctl("show", p["unit"], "-p", "ExecStart", "--value")
+        if "exec_wrapper" in p:
+            verify_wrapper(p["exec_wrapper"], p["install"], p["home"], command)
+        else:
+            require(f"path={Path(p['install'])}/octopus " in command and p["home"] in command,
+                    "user unit ExecStart must point to the exact install octopus and explicit Home")
+
     def rollout(self, raw):
         p = self.validate_plan(raw)
         with self.locked(nonblocking=True):
@@ -586,14 +671,12 @@ require(modulePath).recoverLocalPackageTransactions({
             require(not any(live.with_name(live.name + x).exists() or live.with_name(live.name + x).is_symlink()
                             for x in (".prev", ".staging", ".failed")),
                     "existing swap siblings must be handled outside this rollout")
-            command = self.ctl("show", p["unit"], "-p", "ExecStart", "--value")
-            require(f"path={live}/octopus " in command and p["home"] in command,
-                    "user unit ExecStart must point to the exact install octopus and explicit Home")
+            self.verify_exec_start(p)
             initial = self.unit_status(p["unit"])
             require(initial.get("ActiveState") == "active" and int(initial.get("MainPID", "0")) > 0,
                     "target service must be active before rollout")
             home = Path(p["home"])
-            require(run_verify(home=home, octopus_bin=str(live / "octopus"))["ok"], "A preflight gates failed")
+            require(run_verify(home=home, octopus_bin=str(live / "octopus"), extra_env=node_env(p))["ok"], "A preflight gates failed")
             self.site_check(p, "preflight_cmd")
             pair = "pair-" + secrets.token_hex(10)
             work = live.parent / (".octopus-" + pair)
@@ -622,6 +705,8 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.check_status_plan(j, work / "B/files")
                 self.arm(j)
                 self.site_check(p, "preflight_cmd", deadline=j["deadline"])
+                if "exec_wrapper" in p:
+                    self.verify_exec_start(p)
                 self.no_transactions(p)
                 self.pins(p)
                 # Reserve declarative ownership while the target is still
@@ -656,8 +741,8 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.journal(j, "syncing")
                 result = self.package_script(j, ("packages", "sync"), *opts, forward=True)
                 rows = result.get("results", [])
-                require(result.get("applied") is True and result.get("skipped") == []
-                        and sorted(r["id"] for r in rows) == sorted(p["packages"])
+                verify_skipped(p, result)
+                require(result.get("applied") is True and sorted(r["id"] for r in rows) == sorted(p["packages"])
                         and all(r.get("repaired") is True for r in rows), "package sync failed or scope differed")
                 self.no_transactions(p)
                 self.pins(p)
@@ -666,14 +751,14 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.start(j)
                 self.journal(j, "started")
                 self.wait_ready(j, forward=True)
-                verify = run_verify(home=home, octopus_bin=str(live / "octopus"))
+                verify = run_verify(home=home, octopus_bin=str(live / "octopus"), extra_env=node_env(p))
                 require(verify["ok"], "candidate verification failed: " + ", ".join(verify["failed_gates"]))
                 self.site_check(p, "smoke_cmd", deadline=j["deadline"])
                 self.pins(p)
                 self.no_transactions(p)
                 self.journal(j, "verified")
                 def verify_commit(**options):
-                    gates = run_verify(**options)
+                    gates = run_verify(**options, extra_env=node_env(p))
                     if gates["ok"]:
                         self.site_check(p, "smoke_cmd", deadline=j["deadline"])
                     self.pins(p)

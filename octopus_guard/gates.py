@@ -113,9 +113,14 @@ def _run_json_command(
     }
 
 
-def check_doctor(home: Path, octopus_bin: str | None = None, timeout: int = 60) -> dict[str, Any]:
+def check_doctor(
+    home: Path, octopus_bin: str | None = None, timeout: int = 60, *,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     bin_path = resolve_octopus_bin(octopus_bin)
-    res = _run_json_command([bin_path, "doctor", "--home", str(home), "--json"], timeout=timeout)
+    res = _run_json_command(
+        [bin_path, "doctor", "--home", str(home), "--json"], timeout=timeout, extra_env=extra_env,
+    )
     data = res["data"]
     ok = res["returncode"] == 0 and isinstance(data, dict) and data.get("ok") is True
     reason = None
@@ -136,9 +141,14 @@ def check_doctor(home: Path, octopus_bin: str | None = None, timeout: int = 60) 
     }
 
 
-def check_status(home: Path, octopus_bin: str | None = None, timeout: int = 30) -> dict[str, Any]:
+def check_status(
+    home: Path, octopus_bin: str | None = None, timeout: int = 30, *,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     bin_path = resolve_octopus_bin(octopus_bin)
-    res = _run_json_command([bin_path, "status", "--home", str(home), "--json"], timeout=timeout)
+    res = _run_json_command(
+        [bin_path, "status", "--home", str(home), "--json"], timeout=timeout, extra_env=extra_env,
+    )
     data = res["data"]
     reasons: list[str] = []
     if res["returncode"] != 0:
@@ -171,11 +181,15 @@ def check_status(home: Path, octopus_bin: str | None = None, timeout: int = 30) 
     }
 
 
-def check_packages(home: Path, octopus_bin: str | None = None, timeout: int = 60) -> dict[str, Any]:
+def check_packages(
+    home: Path, octopus_bin: str | None = None, timeout: int = 60, *,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     bin_path = resolve_octopus_bin(octopus_bin)
     res = _run_json_command(
         [bin_path, "packages", "check", "--home", str(home), "--json"],
         timeout=timeout,
+        extra_env=extra_env,
     )
     data = res["data"]
     ok = res["returncode"] == 0 and isinstance(data, dict) and data.get("ok") is True
@@ -198,9 +212,13 @@ def check_packages(home: Path, octopus_bin: str | None = None, timeout: int = 60
     }
 
 
-def check_smoke_cmd(smoke_cmd: str, home: Path, timeout: int = 60) -> dict[str, Any]:
+def check_smoke_cmd(
+    smoke_cmd: str, home: Path, timeout: int = 60, *, extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     t0 = time.monotonic()
     env = systemd_env()
+    if extra_env:
+        env.update(extra_env)
     env["OCTOPUS_HOME"] = str(home)
     try:
         proc = subprocess.run(
@@ -241,17 +259,19 @@ def run_verify(
     allow_package_drift: bool = False,
     smoke_cmd: str | None = None,
     include_packages: bool = True,
+    *,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run all configured verification gates and return a structured report."""
     home = home.resolve()
     gates: dict[str, dict[str, Any]] = {}
 
     gates["declarative_json"] = check_declarative_json(home)
-    gates["doctor"] = check_doctor(home, octopus_bin=octopus_bin)
-    gates["status"] = check_status(home, octopus_bin=octopus_bin)
+    gates["doctor"] = check_doctor(home, octopus_bin=octopus_bin, extra_env=extra_env)
+    gates["status"] = check_status(home, octopus_bin=octopus_bin, extra_env=extra_env)
 
     if include_packages and not allow_package_drift:
-        gates["packages"] = check_packages(home, octopus_bin=octopus_bin)
+        gates["packages"] = check_packages(home, octopus_bin=octopus_bin, extra_env=extra_env)
     elif include_packages and allow_package_drift:
         gates["packages"] = {
             "name": "packages",
@@ -261,7 +281,7 @@ def run_verify(
         }
 
     if smoke_cmd:
-        gates["smoke"] = check_smoke_cmd(smoke_cmd, home=home)
+        gates["smoke"] = check_smoke_cmd(smoke_cmd, home=home, extra_env=extra_env)
 
     failed_gates = [name for name, g in gates.items() if not g.get("ok")]
     return {
