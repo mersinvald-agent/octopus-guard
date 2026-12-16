@@ -215,6 +215,17 @@ Independently review the output and pin its canonical hash with
 new code/config fingerprint. The site preflight must still fence any writers
 outside the stopped target. Use `status` for candidates without owner review.
 
+The Guard package **gate** (not the Octopus CLI or package sync) accepts a
+drift-only report for valid, already materialized runtime memory JSON in
+`driver.system_room` → `artifact/artifact-system-library`. It requires no
+issues or transfers, valid receipts, a readable shipped-file inventory, and
+checks that each modified file is non-shipped, non-executable, an unchanged
+mode, non-symlink, and matches its memory schema. Missing files, mode changes,
+other packages and shipped files still fail. The gate preserves the raw
+`packages check` result and lists the exception as
+`ignored_runtime_memory_files`. Paired health refusals expose failed gates
+and short reasons.
+
 Use `paired-gc PAIR_ID` to preview archival for the newest committed or
 successfully restored pair. `--apply` moves only verified siblings and that
 pair's private staging/work tree under `.octopus-gc-PAIR_ID` alongside the

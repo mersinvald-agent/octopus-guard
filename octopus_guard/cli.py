@@ -21,7 +21,7 @@ from .guard import GuardError, OctopusGuard
 from .snapshot import SnapshotError
 from .telegram import telegram_self_test
 from .bundles import capture_bundle, verify_bundle, stage_bundle
-from .paired import Paired
+from .paired import Paired, PairedGateError
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -332,7 +332,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except (GuardError, SnapshotError, OSError, ValueError) as exc:
         if getattr(args, "as_json", False):
-            _print_json({"ok": False, "error": str(exc)})
+            _print_json({"ok": False, "error": str(exc),
+                         **(exc.details if isinstance(exc, PairedGateError) else {})})
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 1

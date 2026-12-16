@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import resolve_octopus_bin, systemd_env
+from .package_memory import ignored_runtime_memory
 
 
 def check_declarative_json(home: Path) -> dict[str, Any]:
@@ -193,13 +194,20 @@ def check_packages(
     )
     data = res["data"]
     ok = res["returncode"] == 0 and isinstance(data, dict) and data.get("ok") is True
+    ignored, classification = [], None
+    if res["returncode"] == 1 and not res["parse_error"] and isinstance(data, dict):
+        ignored, classification = ignored_runtime_memory(home, data)
+        ok = bool(ignored)
     reason = None
     if not ok:
         if res["parse_error"]:
             reason = res["parse_error"]
         elif isinstance(data, dict):
-            issues = data.get("issues") or []
-            reason = f"packages check ok={data.get('ok')} issues={len(issues)}"
+            issues = data.get("issues")
+            issue_count = len(issues) if isinstance(issues, list) else "unknown"
+            reason = f"packages check ok={data.get('ok')} issues={issue_count}"
+            if classification:
+                reason += f"; {classification}"
         else:
             reason = res["stderr"] or f"exit_code={res['returncode']}"
     return {
@@ -209,6 +217,7 @@ def check_packages(
         "reason": reason,
         "data": data,
         "duration_ms": res["duration_ms"],
+        **({"ignored_runtime_memory_files": ignored} if ignored else {}),
     }
 
 

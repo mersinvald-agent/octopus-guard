@@ -35,6 +35,32 @@ HELPER = "app/scripts/safe-self-update.cjs"
 PKG_ROOT = "client/package-state/transactions"
 
 
+
+def gate_failure_details(report):
+    failed = report["failed_gates"]
+    reasons = {}
+    for name in failed:
+        gate = report["gates"][name]
+        reason = gate.get("reason")
+        if not reason and gate.get("error_count"):
+            reason = f"{gate['error_count']} invalid declarative JSON file(s)"
+        if not reason:
+            reason = f"exit_code={gate['returncode']}" if "returncode" in gate else "gate failed"
+        reasons[name] = " ".join(str(reason).split())[:240]
+    return {"failed_gates": failed, "gate_reasons": reasons}
+
+
+class PairedGateError(GuardError):
+    def __init__(self, message, report):
+        self.details = gate_failure_details(report)
+        summary = "; ".join(f"{name}: {reason}" for name, reason in self.details["gate_reasons"].items())
+        super().__init__(f"{message}: {summary}" if summary else message)
+
+
+def require_gates(report, message):
+    if not report["ok"]:
+        raise PairedGateError(message, report)
+
 def require(test, message):
     if not test:
         raise GuardError(message)
@@ -667,7 +693,8 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.wait_ready(j)
                 gates = run_verify(home=Path(p["home"]), octopus_bin=str(live / "octopus"), extra_env=node_env(p))
                 self.journal(j, "rolled_back", rollback_applied=True, service_healthy=gates["ok"],
-                             recovery_failed_gates=gates["failed_gates"])
+                             recovery_failed_gates=gates["failed_gates"],
+                             recovery_gate_reasons=gate_failure_details(gates)["gate_reasons"])
             self.disarm(j)
             return j
         except Exception as exc:
@@ -709,8 +736,8 @@ require(modulePath).recoverLocalPackageTransactions({
                 unit = self.unit_status(p["unit"])
                 require(unit.get("ActiveState") == "active" and int(unit.get("MainPID", 0)) > 0,
                         "target unit is not active")
-                require(run_verify(home=Path(p["home"]), octopus_bin=str(live / "octopus"),
-                                   extra_env=node_env(p))["ok"], "target health gates failed")
+                require_gates(run_verify(home=Path(p["home"]), octopus_bin=str(live / "octopus"),
+                                         extra_env=node_env(p)), "target health gates failed")
                 inventory(live, self.manifest(j, "b" if j["phase"] == "committed" else "a"))
                 require(self.unit_status(p["unit"]).get("MainPID") == unit["MainPID"],
                         "target changed during GC verification")
@@ -784,7 +811,8 @@ require(modulePath).recoverLocalPackageTransactions({
             require(initial.get("ActiveState") == "active" and int(initial.get("MainPID", "0")) > 0,
                     "target service must be active before rollout")
             home = Path(p["home"])
-            require(run_verify(home=home, octopus_bin=str(live / "octopus"), extra_env=node_env(p))["ok"], "A preflight gates failed")
+            require_gates(run_verify(home=home, octopus_bin=str(live / "octopus"), extra_env=node_env(p)),
+                          "A preflight gates failed")
             self.site_check(p, "preflight_cmd")
             pair = "pair-" + secrets.token_hex(10)
             work = live.parent / (".octopus-" + pair)
@@ -861,7 +889,7 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.journal(j, "started")
                 self.wait_ready(j, forward=True)
                 verify = run_verify(home=home, octopus_bin=str(live / "octopus"), extra_env=node_env(p))
-                require(verify["ok"], "candidate verification failed: " + ", ".join(verify["failed_gates"]))
+                require_gates(verify, "candidate verification failed")
                 self.site_check(p, "smoke_cmd", deadline=j["deadline"])
                 self.pins(p)
                 self.no_transactions(p)
@@ -876,12 +904,15 @@ require(modulePath).recoverLocalPackageTransactions({
                     return gates
                 guard._verify = verify_commit
                 result = guard.commit(tx["tx_id"], paired_owner=pair, paired_deadline=j["deadline"])
+                if not result["ok"] and not result.get("verify", {}).get("ok", True):
+                    require_gates(result["verify"], "paired declarative commit refused")
                 require(result["ok"], "paired declarative commit refused")
                 self.journal(j, "committed", service_healthy=True)
                 self.disarm(j)
                 return j
             except Exception as exc:
-                self.journal(j, j["phase"], forward_error=str(exc))
+                self.journal(j, j["phase"], forward_error=str(exc),
+                             **({"forward_gate_failure": exc.details} if isinstance(exc, PairedGateError) else {}))
                 result = self.rollback_locked(j, "forward_failure")
                 result["ok"] = result["phase"] == "committed"
                 return result
