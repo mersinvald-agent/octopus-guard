@@ -21,6 +21,7 @@ from .guard import GuardError, OctopusGuard
 from .snapshot import SnapshotError
 from .telegram import telegram_self_test
 from .bundles import capture_bundle, verify_bundle, stage_bundle
+from .paired import Paired
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -108,6 +109,15 @@ def _build_parser() -> argparse.ArgumentParser:
         if command == "binary-stage":
             p.add_argument("--destination", type=Path, required=True)
 
+    paired = sub.add_parser("paired-rollout", parents=[common], help="Execute a journaled binary + declarative user rollout")
+    paired.add_argument("--plan", type=Path, required=True)
+    paired.add_argument("--smoke-cmd", default=None, help="Override smoke command in the reviewed plan")
+    paired_status = sub.add_parser("paired-status", parents=[common], help="Read a paired rollout journal")
+    paired_status.add_argument("pair_id")
+    paired_rollback = sub.add_parser("paired-rollback", parents=[common], help="Restore an uncommitted pair")
+    paired_rollback.add_argument("pair_id")
+    paired_rollback.add_argument("--watchdog", action="store_true", help=argparse.SUPPRESS)
+
     # healthcheck
     p_hc = sub.add_parser("healthcheck", parents=[common], help="Reconcile, then check daemon/PID and bounded control readiness")
     p_hc.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
@@ -162,6 +172,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
+        if args.command.startswith("paired-"):
+            controller = Paired(guard.state_dir)
+            if args.command == "paired-rollout":
+                plan = json.loads(args.plan.read_text())
+                if args.smoke_cmd is not None:
+                    plan["smoke_cmd"] = args.smoke_cmd
+                res = controller.rollout(plan)
+                ok = res.get("phase") == "committed"
+            elif args.command == "paired-status":
+                res = controller.load(args.pair_id)
+                ok = True
+            else:
+                res = controller.rollback(args.pair_id, watchdog=args.watchdog)
+                ok = res.get("watchdog_waiting") or res.get("phase") == "committed" or (
+                    res.get("phase") == "rolled_back" and res.get("service_healthy") is not False)
+            _print_json({**res, "ok": ok})
+            return 0 if ok else 1
+
         if args.command in ("reconcile", "alert-self-test", "binary-snapshot", "verify-bundle", "binary-stage"):
             if args.command == "reconcile":
                 res = guard.reconcile(no_alert=args.no_alert)

@@ -178,6 +178,7 @@ def create_snapshot(
     reason: str = "",
     kind: str = "snapshot",
     scopes: tuple[str, ...] = (),
+    paired_owner: str | None = None,
 ) -> dict[str, Any]:
     """Capture a declarative snapshot of `home` into `snapshot_dir`.
 
@@ -416,6 +417,8 @@ def create_snapshot(
         "dirs": dirs,
         "entries": entries,
     }
+    if paired_owner is not None:
+        manifest["paired_owner"] = paired_owner
     atomic_write_json(snapshot_dir / "manifest.json", manifest, mode=0o600)
     return manifest
 

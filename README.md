@@ -143,3 +143,62 @@ It keeps local-only peer timing metrics separate from alert-worthy incidents.
 Run `python3 -B runtime-audit.py` for a manual report without notifications;
 `--dry-run` also skips report writes. Only the scheduled `--notify` invocation
 can send a deduplicated Telegram alert on critical findings.
+
+## Paired Linux user-service rollout
+
+```text
+octopus-guard paired-rollout --plan PLAN.json [--smoke-cmd COMMAND] [--state-dir DIR] [--json]
+octopus-guard paired-status PAIR_ID [--state-dir DIR] [--json]
+octopus-guard paired-rollback PAIR_ID [--state-dir DIR] [--json]
+```
+
+The pair owns the declarative transaction; do **not** use ordinary `commit`,
+`rollback` or `reconcile` to try to recover one half. A completed declarative
+commit is the durable point of no return, even if the coordinator dies before
+writing its final journal entry. `paired-rollback` on a committed pair is a
+no-op. To move away from a committed generation, plan a new rollout.
+
+Plan fields:
+
+| Field | Contract |
+| --- | --- |
+| `home`, `install`, `bundles` | Disjoint canonical absolute paths. A and B are complete verified `binary-snapshot` tags in `bundles`, with a standalone Linux Octopus launcher. |
+| `a`, `b` | Distinct tags; the actual current install must match A's full inventory, modes and bytes. Candidate B supplies the reviewed `safe-self-update.cjs`. |
+| `unit`, `unit_dir` | Target systemd user service with `ExecStart` naming the exact install's `octopus` and explicit Home. Use `$HOME/.config/systemd/user` (shared default guard state) for persistent units, or `$XDG_RUNTIME_DIR/systemd/user` with a disposable `octopus-guard-test-*.service` for a rehearsal. |
+| `packages`, `scope` | Exact package IDs plus every old and new `registry/<kind>/<owner>` and `client/package-state/receipts/<id>.json` scope. The coordinator checks owners against Candidate B's package source and installed receipts. Broad scopes, `state/runs` and `ledger` are not accepted. |
+| `package_status_sha256` | SHA-256 of the reviewed Candidate B `packages status --json` result, canonicalized as UTF-8 `json.dumps(doc, sort_keys=True, separators=(",", ":"))` (Python defaults, no newline). The coordinator repeats the status/dry-run and rejects baseline drift, skipped operations or a repair set differing from the plan. |
+| `preflight_cmd`, `smoke_cmd` | Trusted shell checks without embedded credentials. They receive `OCTOPUS_HOME` and the explicit `OCTOPUS_BIN`. Preflight must prove drain, ingress/other writers fenced, and any host-specific prerequisites; it is run twice. Smoke must verify the actual upgraded client/model/tool routes as appropriate, not just process liveness. Both must return zero. |
+| `immutable`, `node`, `ttl` | Optional Home-relative non-secret file SHA-256 map, Node executable outside the install, and forward deadline (seconds, default 900). GNU `timeout` is required. |
+
+The coordinator reserves a scoped snapshot under the ordinary guard lock and
+owns recovery exclusively: the declarative transaction has a later deadline
+and **no independent declarative timer**. A persistent calendar watchdog
+with a frozen runner is armed before stopping the target. A recovery calendar
+edge also covers a user manager that missed or interrupted the first firing;
+the manager must be enabled/running for any user timer to operate. A systemd
+condition blocks starts while the fence marker exists. Recovery stops the
+target, recovers any incomplete Candidate B package transaction through its
+owner, restores verified A (checked `.prev` or independent staged A), restores
+and checks the scoped snapshot, then starts and verifies the target. The journal
+records `rollback_applied` and `service_healthy` separately. If integrity or
+recovery fails before startup, the service is left fenced; inspect the paired
+journal and watchdog service instead of manually starting it.
+
+The live install's sibling `<install>.staging`, `<install>.prev` and
+`<install>.failed` paths must be absent at entry. Previous and failed
+generations and the independent recovery stage are retained for diagnostics;
+review and archive them before another rollout. Do not run other install or
+package writers against the target while it is enrolled. The coordinator does
+not itself drain unrelated ingress or certify any candidate for production.
+
+To rehearse on temporary paths and disposable **real user-systemd units**:
+
+```sh
+export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+python3 -B tests/paired_systemd.py --swap-helper /offline/candidate/app/scripts/safe-self-update.cjs
+```
+
+The rehearsal uses the real swap/rollback helper, small package/CLI fixtures,
+and exercises success past deadline, smoke-fail rollback and SIGKILL recovery
+from an independent timer. It does not exercise the production package set or
+authorize a live rollout.

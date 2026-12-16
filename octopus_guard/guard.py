@@ -175,6 +175,16 @@ class OctopusGuard:
             protected.add(str(lkg["tx_id"]))
         return protected
 
+    def _paired_mutation_fenced(self, owner: str | None = None) -> bool:
+        # The paired journal remains authoritative after its declarative record
+        # has been completed, until A has started and passed post-restore gates.
+        for journal in (self.state_dir / "paired").glob("pair-*/journal.json"):
+            data = read_json(journal)
+            if (data.get("phase") not in {"prepared", "committed", "rolled_back"}
+                    and (owner is None or data.get("pair_id") != owner)):
+                return True
+        return False
+
     # ------------------------------------------------------------------
     # begin
     # ------------------------------------------------------------------
@@ -187,8 +197,11 @@ class OctopusGuard:
         no_restart: bool = False,
         no_alert: bool = False,
         scopes: tuple[str, ...] = (),
+        paired_owner: str | None = None,
     ) -> dict[str, Any]:
         scopes = normalize_scopes(scopes)
+        if paired_owner and (not no_timer or not no_restart or not scopes):
+            raise GuardError("paired transactions require scopes and an exclusive external watchdog")
         if ttl < 1:
             raise GuardError(f"TTL must be >= 1 second, got {ttl}")
         target_home = (home or default_octopus_home()).expanduser().resolve()
@@ -196,6 +209,8 @@ class OctopusGuard:
             raise GuardError(f"Octopus home directory not found: {target_home}")
 
         with self._locked():
+            if self._paired_mutation_fenced(paired_owner):
+                raise GuardError("a paired rollout/recovery owns declarative mutation")
             if any(self.active_dir.glob("*.json")):
                 raise GuardError("Another transaction is active; run reconcile or finish it first")
             now = utc_now()
@@ -213,6 +228,7 @@ class OctopusGuard:
                 reason=reason,
                 kind="snapshot",
                 scopes=scopes,
+                paired_owner=paired_owner,
             )
 
             now = utc_now()
@@ -238,6 +254,8 @@ class OctopusGuard:
                 "no_alert": bool(no_alert),
                 "scopes": list(scopes),
             }
+            if paired_owner:
+                tx_record["paired_owner"] = paired_owner
             active_path = self._active_tx_path(tx_id)
             atomic_write_json(active_path, tx_record, mode=0o600)
 
@@ -328,7 +346,10 @@ class OctopusGuard:
                         if deadline is None:
                             raise GuardError("invalid transaction deadline")
                         remaining = (deadline - utc_now()).total_seconds()
-                        if remaining <= 0:
+                        if tx.get("paired_owner"):
+                            # Do not enter any declarative-only recovery path.
+                            result = {"ok": True, "action": "paired_watchdog_owned"}
+                        elif remaining <= 0:
                             rb = self._rollback_unlocked(tx_id, reason="reconcile_expired", no_alert=no_alert)
                             result = {
                                 "ok": rb.get("rollback_applied", False) and rb.get("post_rollback_healthy", False),
@@ -359,7 +380,7 @@ class OctopusGuard:
                     result = {"ok": False, "action": "reconcile_failed", "error_type": type(exc).__name__}
                 result["tx_id"] = path.stem
                 results.append(result)
-                if result["action"] not in ("timer_waiting", "timer_disabled", "timer_dispatched"):
+                if result["action"] not in ("timer_waiting", "timer_disabled", "timer_dispatched", "paired_watchdog_owned"):
                     self._log_history("reconcile", result)
             return {"ok": all(r["ok"] for r in results), "transactions": results, "suppressible": suppressible}
 
@@ -392,6 +413,8 @@ class OctopusGuard:
         auto_rollback_on_fail: bool = False,
         no_restart: bool = False,
         no_alert: bool = False,
+        paired_owner: str | None = None,
+        paired_deadline: float | None = None,
     ) -> dict[str, Any]:
         with self._locked():
             active_path = self._active_tx_path(tx_id)
@@ -421,6 +444,10 @@ class OctopusGuard:
                 }
 
             tx = read_json(active_path)
+            if tx.get("paired_owner") != paired_owner:
+                return {"ok": False, "tx_id": tx_id, "error": "transaction owned by paired coordinator"}
+            if paired_owner and (auto_rollback_on_fail or allow_package_drift or paired_deadline is None):
+                raise GuardError("unsafe paired commit options")
             target_home = Path(tx["home"]).resolve()
 
             verify_report = self._verify(
@@ -468,7 +495,8 @@ class OctopusGuard:
                 }
 
             deadline = self._deadline(tx)
-            if deadline is None or deadline <= utc_now():
+            if (deadline is None or deadline <= utc_now()
+                    or (paired_deadline is not None and utc_now().timestamp() >= paired_deadline)):
                 return {"ok": False, "tx_id": tx_id, "status": "expired", "error": "run reconcile"}
             # Gates are green! Transition state durably BEFORE disarming timer (under guard.lock).
             committed_at = iso_utc()
@@ -495,6 +523,8 @@ class OctopusGuard:
                 "created_at": tx.get("created_at"),
                 "committed_at": committed_at,
             }
+            if paired_owner:
+                lkg_record["paired_owner"] = paired_owner
             atomic_write_json(self.lkg_path, lkg_record, mode=0o600)
 
             disarm_info: dict[str, Any] | None = None
@@ -535,6 +565,7 @@ class OctopusGuard:
         force: bool = False,
         scopes: tuple[str, ...] = (),
         include_live_runs: bool = False,
+        paired_owner: str | None = None,
     ) -> dict[str, Any]:
         with self._locked():
             return self._rollback_unlocked(
@@ -545,6 +576,7 @@ class OctopusGuard:
                 force=force,
                 scopes=scopes,
                 include_live_runs=include_live_runs,
+                paired_owner=paired_owner,
             )
 
     def _resolve_rollback_target(
@@ -563,6 +595,8 @@ class OctopusGuard:
             snaps = list_snapshots(self.snapshots_dir)
             if snaps:
                 snap = snaps[0]
+                archived = read_json(Path(snap["dir"]) / "manifest.json")
+                snap["paired_owner"] = archived.get("paired_owner")
                 return snap["tx_id"], snap, Path(snap["dir"]), False, None
             return None, None, None, False, "no active transactions, last_known_good, or snapshots available"
 
@@ -586,6 +620,7 @@ class OctopusGuard:
                 "snapshot_dir": str(snap_dir),
                 "status": "snapshot_only",
                 "scopes": manifest.get("scopes", []),
+                "paired_owner": manifest.get("paired_owner"),
             }
             return tx_id, meta, snap_dir, False, None
 
@@ -600,11 +635,20 @@ class OctopusGuard:
         force: bool = False,
         scopes: tuple[str, ...] = (),
         include_live_runs: bool = False,
+        paired_owner: str | None = None,
     ) -> dict[str, Any]:
+        if self._paired_mutation_fenced(paired_owner):
+            return {"ok": False, "error": "a paired rollout/recovery owns declarative mutation"}
         is_latest_request = tx_id_or_latest == "latest"
         tx_id, meta, snapshot_dir, is_active, err = self._resolve_rollback_target(tx_id_or_latest)
         if err or tx_id is None or meta is None or snapshot_dir is None:
             return {"ok": False, "error": err or "rollback target unavailable"}
+
+        if (meta.get("paired_owner") != paired_owner or
+                (not paired_owner and any(tx.get("paired_owner") for tx in self._load_active_txs()))):
+            return {"ok": False, "error": "transaction owned by paired coordinator", "tx_id": tx_id}
+        if paired_owner and (not is_active or not no_restart or scopes or include_live_runs or force):
+            return {"ok": False, "error": "unsafe paired restore options", "tx_id": tx_id}
 
         if reason == "ttl_expired" and not is_active:
             return {"ok": True, "noop": True, "tx_id": tx_id,
@@ -730,10 +774,13 @@ class OctopusGuard:
 
         # 5. Post-rollback checks: declarative JSON + doctor + status.
         post_json = checked(check_declarative_json, target_home)
-        post_doctor = checked(self._doctor, target_home, octopus_bin=rollback_bin, timeout=20)
-        post_status = checked(self._status, target_home, octopus_bin=rollback_bin, timeout=15)
-
-        post_rollback_healthy = all(g.get("ok") for g in (post_json, post_doctor, post_status))
+        if paired_owner:
+            post_doctor = post_status = {"skipped": "paired_coordinator_checks_after_start"}
+            post_rollback_healthy = None
+        else:
+            post_doctor = checked(self._doctor, target_home, octopus_bin=rollback_bin, timeout=20)
+            post_status = checked(self._status, target_home, octopus_bin=rollback_bin, timeout=15)
+            post_rollback_healthy = all(g.get("ok") for g in (post_json, post_doctor, post_status))
 
         # 6. Update transaction state.
         rolled_back_at = iso_utc()
@@ -778,7 +825,7 @@ class OctopusGuard:
         # - Doctor must pass.
         # - Status must pass unless --no-restart / non-default home (where no daemon runs).
         status_required = is_default_home and not effective_no_restart
-        overall_ok = (
+        overall_ok = bool(post_json.get("ok")) if paired_owner else (
             bool(post_json.get("ok"))
             and bool(post_doctor.get("ok"))
             and (bool(post_status.get("ok")) if status_required else True)
