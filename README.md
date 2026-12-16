@@ -256,3 +256,38 @@ start-rate limit, and rejection of an incomplete stage without stopping A.
 The fixture boots an archive staged through the ordinary CLI with an empty
 `registry/interface`. It does not exercise the production package set or
 authorize a live rollout.
+
+## Stall diagnostics and native Stop recovery (Linux)
+
+```sh
+octopus-guard diagnose-stalls --json
+octopus-guard recover-stalls --json --run run_EXACT_ID
+octopus-guard recover-stalls --json --run run_EXACT_ID --apply [--notify]
+```
+
+`diagnose-stalls` reads the selected Home and Linux process evidence without
+opening a Guard transaction or writing Octopus state. Findings are separate
+from the four standard `verify` gates. `ok` describes scan availability; check
+`incidents` for findings. Defaults: a 300s deferred-queue age, CPU at least 50%
+in a 2s sample **and** over process lifetime, and process and unchanged
+pending/cursor evidence at least 600s old. This is a bounded bootstrap signal,
+not a continuous 10-minute CPU trace. No ledger JSONL scans: continuity is
+looked up by the current run's exact authored artifact via read-only SQLite;
+live process identity includes PID, start ticks and exact interface var dir.
+
+Recovery is dry-run unless explicitly applied to one exact run in the shared
+default Home and Guard state. It does not act on CPU or Telegram findings.
+It requires a healthy running user service, no active or unfinished Guard
+transaction, an idle run and a known provider with no active children or
+result-input binding. It rechecks evidence before native `octopus stop`
+(`--no-start`), and holds the paired/Guard locks while the attempt is in flight.
+A 0600 journal records intent before submission and enforces 15 minutes per
+run, including ambiguous outcomes. Stop admission or an acknowledgement
+alone is not clearance: the report distinguishes that from disappearance of
+pending continuity or release of the observed deferred items. Polling is
+bounded by `--timeout` (default 145s). `--notify` is apply-only and reports
+actual attempts to the configured Telegram Ops destination, topic 7.
+
+Guard cannot make native Stop an atomic compare-and-stop against arbitrary
+concurrent Octopus inputs. Enable automation only for explicitly approved
+runs; test the mount, client scope and Stop behavior in an isolated canary.

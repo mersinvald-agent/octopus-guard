@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -19,9 +20,11 @@ from .config import (
 )
 from .guard import GuardError, OctopusGuard
 from .snapshot import SnapshotError
-from .telegram import telegram_self_test
+from .telegram import telegram_self_test, send_telegram_alert
 from .bundles import capture_bundle, verify_bundle, stage_bundle
 from .paired import Paired, PairedGateError
+from .stalls import diagnose
+from .stall_recovery import recover
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -122,6 +125,21 @@ def _build_parser() -> argparse.ArgumentParser:
     paired_gc.add_argument("pair_id")
     paired_gc.add_argument("--apply", action="store_true")
 
+    for name in ("diagnose-stalls", "recover-stalls"):
+        stall = sub.add_parser(name, parents=[common], help="Inspect stalled provider/intake state"
+                               if name == "diagnose-stalls" else "Preview or submit a guarded native Stop")
+        stall.add_argument("--home", type=Path, default=None)
+        stall.add_argument("--minimum-age", type=int, default=300)
+        if name == "diagnose-stalls":
+            stall.add_argument("--cpu-percent", type=int, default=50)
+            stall.add_argument("--cpu-age", type=int, default=600)
+            stall.add_argument("--sample-seconds", type=float, default=2)
+        else:
+            stall.add_argument("--run", help="Exact run ID; mandatory for --apply")
+            stall.add_argument("--apply", action="store_true")
+            stall.add_argument("--notify", action="store_true", help="Report attempted Stop to Ops topic 7")
+            stall.add_argument("--timeout", type=int, default=145)
+
     # healthcheck
     p_hc = sub.add_parser("healthcheck", parents=[common], help="Reconcile, then check daemon/PID and bounded control readiness")
     p_hc.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
@@ -169,6 +187,44 @@ def _print_verify_human(report: dict[str, Any]) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command in {"diagnose-stalls", "recover-stalls"}:
+        home = (args.home or default_octopus_home()).expanduser().resolve()
+        state = (args.state_dir or default_state_dir()).expanduser().resolve()
+        try:
+            if args.minimum_age < 60:
+                raise GuardError("--minimum-age must be at least 60 seconds")
+            if args.command == "diagnose-stalls":
+                if not (0 < args.cpu_percent <= 100 and args.cpu_age >= 60 and 0.5 <= args.sample_seconds <= 15):
+                    raise GuardError("invalid CPU diagnostic thresholds")
+                res = diagnose(home, minimum_age=args.minimum_age, cpu_percent=args.cpu_percent,
+                               cpu_age=args.cpu_age, sample=args.sample_seconds)
+            else:
+                if not 10 <= args.timeout <= 150:
+                    raise GuardError("--timeout must be 10..150 seconds")
+                if args.notify and not args.apply:
+                    raise GuardError("--notify requires --apply")
+                if args.apply and (not args.run or home != (Path.home() / ".octopus").resolve()
+                                   or state != (Path.home() / ".local/state/octopus-guard").resolve()):
+                    raise GuardError("--apply requires the default Home, shared Guard state, and --run")
+                engine = OctopusGuard(state_dir=state, octopus_bin=args.octopus_bin) if args.apply else None
+                res = recover(home, state, target=args.run, apply=args.apply, minimum_age=args.minimum_age,
+                              timeout=args.timeout, binary=args.octopus_bin, guard=engine)
+                if args.notify and res.get("attempted"):
+                    try:
+                        alert = send_telegram_alert(
+                            home, f"[octopus-guard stall recovery] {res['target']}: "
+                            + ("clearance confirmed" if res["ok"] else "clearance not confirmed"),
+                            thread_id=7, source="stall_recovery", alert_type="recovery" if res["ok"] else "incident",
+                            severity="info" if res["ok"] else "crit", state_dir=state)
+                        res["notification_sent"] = bool(alert.get("sent"))
+                    except (OSError, ValueError):
+                        res["notification_sent"] = False
+            _print_json(res)
+            return 0 if res["ok"] else 1
+        except (GuardError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            _print_json({"ok": False, "error": str(exc)})
+            return 1
 
     guard = OctopusGuard(
         state_dir=args.state_dir,
