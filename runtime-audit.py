@@ -345,7 +345,8 @@ def main():
                 sent = {}
             if key != sent.get("key") or stamp - sent.get("at", 0) >= 24 * 3600:
                 message = "[Octopus 6h audit] Critical on devenv-personal\n" + "\n".join(classes[:12])
-                if send_telegram_alert(home / ".octopus", message, chat_id=GROUP, thread_id=7).get("sent"):
+                if send_telegram_alert(home / ".octopus", message, chat_id=GROUP, thread_id=7,
+                                       source="runtime_audit", alert_type="audit", severity="crit").get("sent"):
                     atomic_write_json(out / "last-alert.json", {"key": key, "at": stamp}, mode=0o600)
         print(json.dumps(report, sort_keys=True))
         return 1 if any(x.startswith("collector_failed:") for x in report["critical"]) else 0

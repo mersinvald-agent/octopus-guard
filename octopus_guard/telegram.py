@@ -5,14 +5,18 @@ SECURITY: Never log, return, or print the Telegram bot token or any URL containi
 
 from __future__ import annotations
 
+import fcntl
 import json
+import logging
+import re
+import stat
 import os
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .config import load_guard_config
+from .config import default_state_dir, iso_utc, load_guard_config
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -86,6 +90,63 @@ def telegram_self_test(home: Path) -> dict[str, Any]:
             "network_used": False}
 
 
+ALERT_MAX_BYTES = 10 * 1024 * 1024
+LOG = logging.getLogger(__name__)
+
+
+def redact_alert(text: str, token: str | None = None) -> str:
+    text = redact_token(text, token)
+    text = re.sub(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>\"']+", "[REDACTED URL]", text)
+    text = re.sub(r"(?i)\b(?:bot)?\d{3,}:[a-z0-9_-]{5,}", "[REDACTED]", text)
+    text = re.sub(r"(?i)\b(bearer|basic)\s+[a-z0-9_.~+/=-]+", r"\1 [REDACTED]", text)
+    return re.sub(r"(?i)\b(token|api[_-]?key|password|secret|authorization)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s&;,]+)",
+                  r"\1=[REDACTED]", text)
+
+
+def append_alert(state_dir: Path, record: dict[str, Any]) -> None:
+    """Serialize appends and rotation across the independent watchdog units."""
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dfd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(dfd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError("unsafe alert state directory")
+        flags = os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open("alerts.lock", flags | os.O_RDWR, 0o600, dir_fd=dfd), "ab") as lock:
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                raise OSError("unsafe alert lock")
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            raw = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+            def open_log():
+                fd = os.open("alerts.jsonl", flags | os.O_APPEND | os.O_RDWR, 0o600, dir_fd=dfd)
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.close(fd)
+                    raise OSError("unsafe alert log")
+                os.fchmod(fd, 0o600)
+                return fd
+
+            fd = open_log()
+            try:
+                size = os.fstat(fd).st_size
+                if size and size + len(raw) > ALERT_MAX_BYTES:
+                    os.replace("alerts.jsonl", "alerts.jsonl.1", src_dir_fd=dfd, dst_dir_fd=dfd)
+                    new_fd = open_log()
+                    os.close(fd)
+                    fd, size = new_fd, 0
+                if size and os.pread(fd, 1, size - 1) != b"\n":
+                    # Isolate a partial record left by an interrupted append.
+                    raw = b"\n" + raw
+                with os.fdopen(os.dup(fd), "ab") as log:
+                    log.write(raw)
+                    log.flush()
+                    os.fsync(log.fileno())
+                os.fsync(dfd)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(dfd)
+
+
 def send_telegram_alert(
     home: Path,
     message: str,
@@ -95,25 +156,51 @@ def send_telegram_alert(
     timeout: int = 10,
     api_base: str = TELEGRAM_API_BASE,
     config_path: Path | None = None,
+    *,
+    source: str = "guard",
+    alert_type: str = "alert",
+    severity: str = "warn",
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Send a plain-text alert directly via Telegram Bot API (0 LLM tokens)."""
-    token = load_telegram_token(home, env_file_override=env_file_override)
-    if not token:
-        return {
-            "sent": False,
-            "error": "TELEGRAM_BOT_TOKEN unavailable",
-            "status_code": None,
-        }
+    """Send via Telegram and independently record the local delivery outcome."""
+    token = None
+    resolved_chat = resolved_thread = None
+    try:
+        resolved_chat = _resolve_chat_id(chat_id, config_path=config_path)
+        resolved_thread = _resolve_thread_id(thread_id, config_path=config_path)
+        token = load_telegram_token(home, env_file_override=env_file_override)
+        if not token or resolved_chat is None:
+            result = {"sent": False, "status_code": None,
+                      "error": "TELEGRAM_BOT_TOKEN unavailable" if not token else "telegram_chat_id not configured"}
+        else:
+            result = _send(token, message, resolved_chat, resolved_thread, timeout, api_base)
+    except Exception as exc:  # Never propagate URL-bearing exceptions.
+        result = {"sent": False, "status_code": None, "error": type(exc).__name__}
 
-    resolved_chat = _resolve_chat_id(chat_id, config_path=config_path)
-    resolved_thread = _resolve_thread_id(thread_id, config_path=config_path)
-    if resolved_chat is None:
-        return {
-            "sent": False,
-            "error": "telegram_chat_id not configured (set ~/.config/octopus-guard/config.json or OCTOPUS_GUARD_TELEGRAM_CHAT_ID)",
-            "status_code": None,
-        }
+    delivered = result.get("sent") is True
+    # Never copy HTTP response bodies or exceptions into the mirror.
+    code = result.get("status_code")
+    error = (None if delivered else f"HTTP {code}" if type(code) is int and code >= 400
+             else "configuration_or_transport_failure")
+    try:
+        append_alert(state_dir if state_dir is not None else default_state_dir(), {
+            "schema_version": 1, "ts": iso_utc(), "source": redact_alert(source, token)[:80],
+            "alert_type": redact_alert(alert_type, token)[:80],
+            "severity": severity if severity in ("crit", "warn", "info") else "warn",
+            "chat_id": resolved_chat, "topic_id": resolved_thread,
+            "text": redact_alert(message, token)[:4000], "delivered": delivered, "error": error,
+        })
+        result["mirrored"] = True
+    except Exception as exc:
+        LOG.warning("Local Telegram alert mirror failed: %s", type(exc).__name__)
+        result["mirrored"] = False
+    if isinstance(result.get("error"), str):
+        result["error"] = redact_alert(result["error"], token)
+    return result
 
+
+def _send(token: str, message: str, resolved_chat: int, resolved_thread: int | None,
+          timeout: int, api_base: str) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "chat_id": resolved_chat,
         "text": message[:4000],

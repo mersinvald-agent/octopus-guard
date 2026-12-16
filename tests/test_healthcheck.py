@@ -86,6 +86,22 @@ class TestHealthcheck(unittest.TestCase):
             self.assertFalse(r2["ok"])
             self.assertEqual(len(alerts), 0)
             self.assertTrue(str(r2["alert"]["skipped"]).startswith("active_transaction:"))
+    def test_status_gate_timeout_and_reason_reach_alert(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status = Mock(return_value={"ok": False, "reason": "exit_code=124; timeout after 35s"})
+            alert = Mock(return_value={"sent": True})
+            guard = OctopusGuard(state_dir=root / "guard-state",
+                                 unit_status_fn=lambda _: {"active": True, "main_pid": 42},
+                                 alert_fn=alert)
+            guard._status = status
+            result = guard.healthcheck(home=build_fake_home(root), fail_threshold=1)
+            self.assertFalse(result["ok"])
+            self.assertEqual(status.call_args.kwargs["timeout"], 35)
+            self.assertIn("timeout after 35s", alert.call_args.kwargs["message"])
+            self.assertEqual(alert.call_args.kwargs["source"], "healthcheck")
+            self.assertEqual(alert.call_args.kwargs["alert_type"], "incident")
 
 
 if __name__ == "__main__":

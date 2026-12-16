@@ -48,8 +48,10 @@ from .systemd import (
     get_unit_status,
     restart_octopus_and_wait,
 )
-from .telegram import send_telegram_alert
+from .telegram import redact_alert, send_telegram_alert
 
+
+DEFAULT_HEALTHCHECK_STATUS_TIMEOUT = 35
 
 class GuardError(RuntimeError):
     """Raised on invalid transaction state or failed guard operation."""
@@ -767,7 +769,9 @@ class OctopusGuard:
                 f"post-status: {st_str}\n"
                 f"postmortem: {failed_backup_dir}"
             )
-            alert_info = checked(self._alert, home=target_home, message=msg)
+            alert_info = checked(self._alert, home=target_home, message=msg, source="rollback",
+                                 alert_type="rollback", severity="warn" if post_rollback_healthy else "crit",
+                                 state_dir=self.state_dir)
 
         # Determine overall ok:
         # - Declarative restore and JSON check must succeed.
@@ -894,7 +898,8 @@ class OctopusGuard:
             reconcile = self.reconcile(no_alert=no_alert)
             now = utc_now()
             now_iso = iso_utc(now)
-            status_gate = self._status(target_home, octopus_bin=self.octopus_bin, timeout=15)
+            status_gate = self._status(target_home, octopus_bin=self.octopus_bin,
+                                       timeout=DEFAULT_HEALTHCHECK_STATUS_TIMEOUT)
             unit = self._unit_status(OCTOPUS_SERVICE_UNIT)
             pid_ok = bool(unit.get("active") and (unit.get("main_pid") or 0) > 0)
 
@@ -929,14 +934,19 @@ class OctopusGuard:
                             f"Octopus service & control status are healthy again "
                             f"(after {prev_failures} consecutive failure(s))."
                         )
-                        res = self._alert(home=target_home, message=msg)
+                        res = self._alert(home=target_home, message=msg, source="healthcheck",
+                                          alert_type="recovery", severity="info", state_dir=self.state_dir)
                         alert_info = {"type": "recovery", **res}
             else:
                 failures = int(prev_state.get("consecutive_failures", 0)) + 1
                 reasons = []
                 for gname in failed_gates:
                     g = gates[gname]
-                    reasons.append(gname)
+                    if gname == "status":
+                        detail = g.get("reason") or g.get("detail") or "not_ready"
+                        reasons.append(f"status: {redact_alert(str(detail))[:500]}")
+                    else:
+                        reasons.append(gname)
                 summary = "; ".join(reasons)
 
                 state["consecutive_failures"] = failures
@@ -983,7 +993,8 @@ class OctopusGuard:
                             f"reason: {summary}\n"
                             f"inspect: octopus-guard status; journalctl --user -u octopus.service"
                         )
-                        res = self._alert(home=target_home, message=msg)
+                        res = self._alert(home=target_home, message=msg, source="healthcheck",
+                                          alert_type="incident", severity="crit", state_dir=self.state_dir)
                         alert_info = {"type": "incident", **res}
                         if res.get("sent"):
                             state["incident_active"] = True

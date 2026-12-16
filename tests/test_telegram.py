@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import stat
+from unittest.mock import patch
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -65,6 +67,7 @@ class TestTelegram(unittest.TestCase):
                     message="rollback alert test",
                     api_base=f"http://127.0.0.1:{port}",
                     config_path=cfg_path,
+                    state_dir=root / "mirrors",
                 )
                 self.assertTrue(res["sent"])
                 self.assertEqual(received[0]["body"]["chat_id"], -1001234567890)
@@ -74,17 +77,56 @@ class TestTelegram(unittest.TestCase):
                 mode["fail"] = True
                 err_res = send_telegram_alert(
                     home=home,
-                    message="rollback alert error test",
+                    message="rollback 123456:TEST_SECRET_TOKEN_XYZ https://example.test/path?token=URL_SECRET",
                     api_base=f"http://127.0.0.1:{port}",
                     config_path=cfg_path,
+                    state_dir=root / "mirrors",
                 )
                 self.assertFalse(err_res["sent"])
                 self.assertEqual(err_res["status_code"], 401)
                 self.assertNotIn("TEST_SECRET_TOKEN_XYZ", json.dumps(err_res))
                 self.assertIn("[REDACTED]", err_res["error"])
+                mirror = root / "mirrors/alerts.jsonl"
+                copied = mirror.read_text()
+                self.assertNotIn("TEST_SECRET_TOKEN_XYZ", copied)
+                self.assertNotIn("URL_SECRET", copied)
+                self.assertEqual(stat.S_IMODE(mirror.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(mirror.parent.stat().st_mode), 0o700)
+                records = [json.loads(row) for row in copied.splitlines()]
+                self.assertEqual([r["delivered"] for r in records], [True, False])
+                self.assertEqual(records[-1]["error"], "HTTP 401")
+                self.assertEqual(records[-1]["topic_id"], 42)
+
         finally:
             server.shutdown()
             server.server_close()
+    def test_mirror_failure_does_not_suppress_send_and_missing_token_is_mirrored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "not_directory"
+            bad.touch()
+            with patch("octopus_guard.telegram._send", return_value={"sent": True}) as send:
+                result = send_telegram_alert(build_fake_home(root), "test", chat_id=1, thread_id=7, state_dir=bad)
+            send.assert_called_once()
+            self.assertTrue(result["sent"])
+            self.assertFalse(result["mirrored"])
+            result = send_telegram_alert(root, "not delivered", chat_id=1, thread_id=7,
+                                         env_file_override=root / "missing", state_dir=root / "mirror")
+            self.assertFalse(result["sent"])
+            self.assertTrue(result["mirrored"])
+            self.assertFalse(json.loads((root / "mirror/alerts.jsonl").read_text())["delivered"])
+
+    def test_alert_log_rotates_with_private_permissions(self):
+        from octopus_guard.telegram import append_alert
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            with patch("octopus_guard.telegram.ALERT_MAX_BYTES", 100):
+                for i in range(3):
+                    append_alert(state, {"seq": i, "text": "x" * 45})
+            self.assertEqual(json.loads((state / "alerts.jsonl").read_text())["seq"], 2)
+            old = state / "alerts.jsonl.1"
+            self.assertEqual(json.loads(old.read_text())["seq"], 1)
+            self.assertEqual(stat.S_IMODE(old.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":
