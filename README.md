@@ -144,6 +144,15 @@ Run `python3 -B runtime-audit.py` for a manual report without notifications;
 `--dry-run` also skips report writes. Only the scheduled `--notify` invocation
 can send a deduplicated Telegram alert on critical findings.
 
+### Binary bundle directory inventory
+
+New `binary-snapshot` archives use manifest v2: it records each included
+directory (including empty directories and included files' ancestors) and its
+mode, in addition to file bytes and modes. Verification and staging check the
+complete inventory. Legacy v1 archives remain readable, but cannot recover
+directories not captured at the time. Re-capture both A and B from intact
+generations under new tags before using pre-fix archives for a rollout.
+
 ## Paired Linux user-service rollout
 
 ```text
@@ -179,14 +188,18 @@ independent watchdog's user-systemd environment.
 
 The coordinator reserves a scoped snapshot under the ordinary guard lock and
 owns recovery exclusively: the declarative transaction has a later deadline
-and **no independent declarative timer**. A persistent calendar watchdog
-with a frozen runner is armed before stopping the target. A recovery calendar
+and **no independent declarative timer**. Before reserving the transaction or stopping the target, the coordinator verifies
+the staged B inventory, distribution roots, package library, executables and
+the staged CLI's `--version`. A persistent calendar watchdog with a frozen
+runner is armed before stopping the target. A recovery calendar
 edge also covers a user manager that missed or interrupted the first firing;
 the manager must be enabled/running for any user timer to operate. A systemd
 condition blocks starts while the fence marker exists. Recovery stops the
 target, recovers any incomplete Candidate B package transaction through its
 owner, restores verified A (checked `.prev` or independent staged A), restores
-and checks the scoped snapshot, then starts and verifies the target. The journal
+and checks the scoped snapshot, then clears the unit's start-rate limit,
+starts and verifies the target. Scoped restore and verification both leave
+`.octopus-publication` bookkeeping out of the declarative comparison. The journal
 records `rollback_applied` and `service_healthy` separately. If integrity or
 recovery fails before startup, the service is left fenced; inspect the paired
 journal and watchdog service instead of manually starting it.
@@ -206,6 +219,9 @@ python3 -B tests/paired_systemd.py --swap-helper /offline/candidate/app/scripts/
 ```
 
 The rehearsal uses the real swap/rollback helper, small package/CLI fixtures,
-and exercises success past deadline, smoke-fail rollback and SIGKILL recovery
-from an independent timer. It does not exercise the production package set or
+and exercises success past deadline, smoke-fail rollback (including publication
+metadata), SIGKILL recovery from an independent timer, recovery from systemd's
+start-rate limit, and rejection of an incomplete stage without stopping A.
+The fixture boots an archive staged through the ordinary CLI with an empty
+`registry/interface`. It does not exercise the production package set or
 authorize a live rollout.

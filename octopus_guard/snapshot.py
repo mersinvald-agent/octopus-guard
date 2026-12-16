@@ -464,6 +464,10 @@ def _atomic_replace_symlink(target: str, dst: Path) -> None:
         raise
 
 
+def is_publication_path(rel: str) -> bool:
+    return ".octopus-publication" in PurePosixPath(rel).parts
+
+
 def restore_snapshot(
     home: Path, snapshot_dir: Path, *,
     scopes: tuple[str, ...] = (), include_live_runs: bool = False,
@@ -481,7 +485,7 @@ def restore_snapshot(
 
     def selected(rel: str) -> bool:
         # Publication bookkeeping in a pre-existing tree is not configuration.
-        return (".octopus-publication" not in PurePosixPath(rel).parts
+        return (not is_publication_path(rel)
                 and (not scopes or any(rel == scope or rel.startswith(scope + "/") for scope in scopes)))
 
     def protected(rel: str) -> bool:

@@ -17,11 +17,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .bundles import _file, _sha, _tag, stage_bundle, verify_bundle
+from .bundles import _entry, _file, _sha, _tag, stage_bundle, verify_bundle, verify_inventory as inventory
 from .config import atomic_write_bytes, atomic_write_json, default_state_dir, ensure_secure_dir, iso_utc, read_json, systemd_env
 from .gates import check_status, run_verify
 from .guard import GuardError, OctopusGuard
-from .snapshot import create_snapshot, normalize_scopes
+from .snapshot import create_snapshot, is_publication_path, normalize_scopes
 
 TERMINAL = {"committed", "rolled_back"}
 SAFE_PATH = re.compile(r"/[a-zA-Z0-9._/+:-]+")
@@ -137,21 +137,10 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def inventory(root, manifest):
-    require(root.is_dir() and not root.is_symlink(), "generation directory missing or symlink")
-    expected = manifest["files"]
-    actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_symlink() or not p.is_dir()}
-    require(actual == expected.keys(), "generation inventory differs from bundle")
-    for rel, entry in expected.items():
-        p = _file(root, rel)
-        st = p.stat()
-        require(stat.S_IMODE(st.st_mode) == entry["mode"] and st.st_size == entry["size"]
-                and _sha(p) == entry["sha256"], f"generation mismatch: {rel}")
-
-
 def snapshot_identity(doc):
     return ({key: {k: v for k, v in entry.items() if k != "src_stat"}
-             for key, entry in doc["entries"].items()}, set(doc["dirs"]))
+             for key, entry in doc["entries"].items() if not is_publication_path(key)},
+            {d for d in doc["dirs"] if not is_publication_path(d)})
 
 
 class Paired:
@@ -308,14 +297,23 @@ class Paired:
         require(status.get("MainPID") == "0" and status.get("ActiveState") in {"inactive", "failed"},
                 "target did not stop; no restoration attempted")
 
-    def start(self, j):
+    def start(self, j, *, recovering=False):
         p = j["plan"]
+        unit = p["unit"]
         if "exec_wrapper" in p:
             self.verify_exec_start(p)
+        if recovering:
+            # Clear both the failed state and systemd's start-rate counter.
+            # Do this with the stop fence still in place.
+            try:
+                self.ctl("reset-failed", unit)
+            except GuardError:
+                status = self.unit_status(unit)
+                if not (status.get("ActiveState") == "inactive" and status.get("Result") == "success"):
+                    raise
         marker = self.paths(j)[3]
         marker.unlink(missing_ok=True)
         sync_dir(marker.parent)
-        unit = j["plan"]["unit"]
         self.ctl("start", unit)
         status = self.unit_status(unit)
         require(status.get("ActiveState") == "active" and int(status.get("MainPID", "0")) > 0,
@@ -478,6 +476,27 @@ const [modulePath,library,home,...ids]=process.argv.slice(1);
                     isinstance(r, str) and SCOPE.fullmatch(r) and r in p["scope"] for r in required),
                 "reviewed snapshot scopes do not cover all old and new package owners")
 
+    def check_staged_distribution(self, j, staged):
+        p = j["plan"]
+        inventory(staged, self.manifest(j, "b"))
+        runtime = "app/build/cli/runtime"
+        for suffix in ("registry/interface", "local-packages/registry/interface",
+                       "local-packages/packages", "local-packages/packs"):
+            rel = f"{runtime}/{suffix}"
+            require(_entry(staged, rel).is_dir(), f"staged distribution missing directory: {rel}")
+        for rel in (f"{runtime}/registry/.octopus-source.json",
+                    f"{runtime}/local-packages/registry/.octopus-source.json"):
+            _file(staged, rel)
+        for rel in ("octopus", f"{runtime}/bin/octopus"):
+            require(os.access(_file(staged, rel), os.X_OK), f"staged executable is not runnable: {rel}")
+        index = _file(staged, "app/cli/index.cjs")
+        try:
+            self.cmd([p["node"], index, "--version"], timeout=30, deadline=j["deadline"],
+                     extra_env={**node_env(p), "OCTOPUS_HOME": p["home"],
+                                "OCTOPUS_BIN": str(staged / "octopus")})
+        except GuardError as exc:
+            raise GuardError(f"staged CLI smoke failed: {exc}") from None
+
     def check_status_plan(self, j, install):
         p = j["plan"]
         self.verify_scope_owners(j, install)
@@ -625,7 +644,7 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.no_transactions(p)
                 self.sync_declarations(p)
                 self.journal(j, "rollback_restored", rollback_applied=True)
-                self.start(j)
+                self.start(j, recovering=True)
                 self.wait_ready(j)
                 gates = run_verify(home=Path(p["home"]), octopus_bin=str(live / "octopus"), extra_env=node_env(p))
                 self.journal(j, "rolled_back", rollback_applied=True, service_healthy=gates["ok"],
@@ -702,6 +721,7 @@ require(modulePath).recoverLocalPackageTransactions({
             j["deadline"] = int(time.time()) + p["ttl"]
             self.journal(j, "prepared")
             try:
+                self.check_staged_distribution(j, work / "B/files")
                 self.check_status_plan(j, work / "B/files")
                 self.arm(j)
                 self.site_check(p, "preflight_cmd", deadline=j["deadline"])

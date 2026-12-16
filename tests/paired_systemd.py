@@ -20,7 +20,6 @@ import uuid
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from octopus_guard.bundles import capture_bundle
 from octopus_guard.paired import fingerprint
 
 GUARD = REPO / "bin/octopus-guard"
@@ -35,7 +34,7 @@ def put(path, value, mode=0o600):
 
 
 OCTOPUS = r'''#!/usr/bin/python3
-import json,os,pathlib,shutil,signal,sys,time
+import json,os,pathlib,shutil,signal,subprocess,sys,time
 root=pathlib.Path(__file__).resolve().parent
 home=pathlib.Path(sys.argv[sys.argv.index("--home")+1])
 gen=(root/"generation").read_text()
@@ -44,16 +43,32 @@ if sys.argv[1]!="up":
     if os.environ.get("OCTOPUS_NODE")!=node or shutil.which("node")!=node:
         sys.exit(91)
 decl=home/"registry/interface/fixture/interface.json"
+runtime=root/"app/build/cli/runtime"
+crash=gen=="B" and (home/"crash-loop").exists()
 if sys.argv[1]=="up":
+    if not (runtime/"registry/interface").is_dir(): sys.exit(92)
     def log(event):
         with (home.parent/"lifecycle").open("a") as f:
             f.write(event+" "+gen+" "+json.loads(decl.read_text())["generation"]+"\n")
     def stop(*args): log("stop"); sys.exit(0)
     signal.signal(signal.SIGTERM,stop)
     log("start")
+    if crash:
+        time.sleep(.8)
+        sys.exit(1)
     while True: time.sleep(.1)
 elif sys.argv[1]=="status":
-    print(json.dumps(dict(ready=True,runtimeReady=True,clientReady=True,interfaceFailures=[])))
+    if crash:
+        unit=(home/"unit").read_text()
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            result=subprocess.check_output(["systemctl","--user","show",unit,"-p","Result","--value"],text=True).strip()
+            logs=subprocess.check_output(["journalctl","--user","-u",unit,"-n","30","--no-pager","--output","cat"],text=True)
+            if result=="start-limit-hit" or "Start request repeated too quickly" in logs:
+                (home.parent/"saw-start-limit").write_text("start-limit-hit")
+                break
+            time.sleep(.05)
+    print(json.dumps(dict(ready=not crash,runtimeReady=not crash,clientReady=not crash,interfaceFailures=[])))
 elif sys.argv[1]=="packages":
     ok=json.loads(decl.read_text())["generation"]==gen
     print(json.dumps(dict(ok=ok,issues=[],packageDrift=[])))
@@ -86,6 +101,10 @@ module.exports.repairLocalPackages=async({activeRegistryRoot,stateRoot})=>{
  ctl("start",unit); // simulate a competing manual restart; the stop fence must reject it
  if(ctl("is-active","--quiet",unit).status===0)throw Error("stop fence failed");
  fs.writeFileSync(path.join(activeRegistryRoot,"interface/fixture/interface.json"),'{"generation":"B"}');
+ const publication=path.join(activeRegistryRoot,"interface/fixture/.octopus-publication");
+ fs.mkdirSync(publication,{recursive:true});
+ fs.writeFileSync(path.join(publication,"active.lock"),"preserve");
+ fs.writeFileSync(path.join(publication,"note.json"),"{}");
  fs.writeFileSync(path.join(stateRoot,"receipts",id+".json"),JSON.stringify({package_id:id,members,generation:"B"}));
  return {changed:true};
 };
@@ -129,6 +148,8 @@ def scenario(kind, helper, runtime):
             put(p, payload)
         put(home / "unit", unit)
         put(home / "expected-node", str(node))
+        if kind == "crash-loop":
+            put(home / "crash-loop", "")
         if kind == "smoke-fail":
             put(home / "expect-skip", "")
         for gen, target in (("A", install), ("B", source_b)):
@@ -137,25 +158,44 @@ def scenario(kind, helper, runtime):
             runtime_tree = target / "app/build/cli/runtime"
             put(runtime_tree / "runtime-build-receipt.json",
                 json.dumps({"schema": "octopus.cli_runtime_distribution", "revision": gen}))
-            put(runtime_tree / "registry/interface/pin/interface.json", "{}")
-            put(runtime_tree / "local-packages/registry/interface/placeholder/interface.json", "{}")
+            put(runtime_tree / "registry/mark/pin/mark.json", "{}")
+            put(runtime_tree / "registry/.octopus-source.json", "{}")
+            put(runtime_tree / "local-packages/registry/.octopus-source.json", "{}")
+            put(runtime_tree / "bin/octopus", "#!/bin/sh\nexit 0\n", 0o755)
+            for rel in ("registry/interface", "local-packages/registry/interface",
+                        "local-packages/packages", "local-packages/packs"):
+                if not (gen == "B" and kind == "incomplete" and rel == "registry/interface"):
+                    (runtime_tree / rel).mkdir(parents=True)
+            put(target / "app/cli/index.cjs",
+                "const fs=require('node:fs'), path=require('node:path');\n"
+                "const r=path.resolve(__dirname,'../build/cli/runtime');\n"
+                "if(process.argv[2]!=='--version'||!fs.statSync(path.join(r,'registry/interface')).isDirectory()) process.exit(2);\n"
+                "console.log('fixture Octopus 0.1.2');\n")
             put(target / "app/scripts/safe-self-update.cjs", helper.read_text())
             put(target / "app/electron/localPackages.cjs", OWNER_CODE)
             put(target / "app/electron/packageStorage.cjs", "exports.createPackageStoragePublisher=()=>({});\n")
         import hashlib
-        pin = home / "registry/interface/pin/interface.json"
+        pin = home / "registry/mark/pin/mark.json"
         put(pin, "{}")
-        capture_bundle(bundles, "A", install, ("octopus", "generation", "app"))
-        capture_bundle(bundles, "B", source_b, ("octopus", "generation", "app"))
+        for tag, source in (("A", install), ("B", source_b)):
+            invoke([GUARD, "binary-snapshot", tag, "--root", source, "--bundles-dir", bundles,
+                    "--octopus-bin", source / "octopus",
+                    "--include", "octopus", "--include", "generation", "--include", "app"])
+        install.rename(root / "A-source")
+        staged_a = root / "staged-A"
+        invoke([GUARD, "binary-stage", "A", "--bundles-dir", bundles, "--destination", staged_a,
+                "--octopus-bin", root / "A-source/octopus"])
+        (staged_a / "files").rename(install)
+        assert not list((install / "app/build/cli/runtime/registry/interface").iterdir())
         preview = invoke([node, source_b / "app/scripts/safe-self-update.cjs", "packages", "status",
                           f"--install-dir={source_b}", f"--home={home}", "--json"])
-        smoke = {"happy": "true", "smoke-fail": "false", "sigkill": "sleep 14"}[kind]
+        smoke = {"happy": "true", "smoke-fail": "false", "sigkill": "sleep 14", "crash-loop": "true", "incomplete": "true"}[kind]
         plan = {"home": str(home), "install": str(install), "unit": unit, "unit_dir": str(runtime),
                 "bundles": str(bundles), "a": "A", "b": "B", "node": str(node),
                 "scope": ["registry/interface/fixture", f"client/package-state/receipts/{PACKAGE}.json"],
                 "packages": [PACKAGE], "package_status_sha256": fingerprint(json.loads(preview.stdout)),
                 "preflight_cmd": "true", "smoke_cmd": smoke, "ttl": 13,
-                "immutable": {"registry/interface/pin/interface.json": hashlib.sha256(b"{}").hexdigest()}}
+                "immutable": {"registry/mark/pin/mark.json": hashlib.sha256(b"{}").hexdigest()}}
         command = f"{install}/octopus up --home {home}"
         if kind == "smoke-fail":
             wrapper = root / "wrapper"
@@ -165,7 +205,9 @@ def scenario(kind, helper, runtime):
                         expected_skipped=[{"id": "deferred_fixture", "action": "repair"}], ready_timeout=120)
             command = str(wrapper)
         put(root / "plan.json", json.dumps(plan))
-        put(unit_path, f"[Service]\nExecStart={command}\nTimeoutStopSec=5s\n")
+        limits = "[Unit]\nStartLimitIntervalSec=35\nStartLimitBurst=3\n" if kind == "crash-loop" else ""
+        restart = "Restart=on-failure\nRestartSec=30ms\n" if kind == "crash-loop" else ""
+        put(unit_path, f"{limits}[Service]\nExecStart={command}\nTimeoutStopSec=5s\n{restart}")
         process = None
         def get_journal():
             all_journals = list((state / "paired").glob("pair-*/journal.json"))
@@ -174,6 +216,7 @@ def scenario(kind, helper, runtime):
             ctl("daemon-reload")
             ctl("start", unit)
             wait_for(lambda: (root / "lifecycle").exists())
+            pid_a = ctl("show", unit, "-p", "MainPID", "--value")
             flow = [str(GUARD), "paired-rollout", "--plan", str(root / "plan.json"), "--state-dir", str(state), "--json"]
             if kind == "sigkill":
                 process = subprocess.Popen(flow, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -202,6 +245,10 @@ def scenario(kind, helper, runtime):
                 assert get_journal()["phase"] == "committed"
                 explicit = invoke([GUARD, "paired-rollback", result["pair_id"], "--state-dir", state])
                 assert json.loads(explicit.stdout)["phase"] == "committed"
+            elif kind == "incomplete":
+                assert result["phase"] == "rolled_back" and not result["rollback_needed"], result
+                assert "staged distribution missing directory" in result["forward_error"], result
+                assert pid_a == ctl("show", unit, "-p", "MainPID", "--value")
             else:
                 assert result["phase"] == "rolled_back" and result["rollback_applied"] and result["service_healthy"], result
             want = "B" if kind == "happy" else "A"
@@ -210,10 +257,24 @@ def scenario(kind, helper, runtime):
             assert json.loads(receipt.read_text())["generation"] == want
             assert ctl("is-active", unit) == "active"
             life = (root / "lifecycle").read_text().splitlines()
-            expected = ["start A A", "stop A A", "start B B"]
-            if kind != "happy":
-                expected += ["stop B B", "start A A"]
-            assert life == expected, life
+            if kind == "incomplete":
+                assert life == ["start A A"], life
+            elif kind == "crash-loop":
+                marker = root / "saw-start-limit"
+                assert marker.exists() and marker.read_text() == "start-limit-hit", (
+                    life, result, ctl("show", unit, "-p", "StartLimitBurst", "-p", "Restart"),
+                    invoke(["journalctl", "--user", "-u", unit, "-n", "30", "--no-pager"], check=False).stdout)
+                assert life[:2] == ["start A A", "stop A A"] and life[-1] == "start A A", life
+                assert life[2:-1].count("start B B") >= 2 and set(life[2:-1]) == {"start B B"}, life
+            else:
+                expected = ["start A A", "stop A A", "start B B"]
+                if kind != "happy":
+                    expected += ["stop B B", "start A A"]
+                assert life == expected, life
+            if kind not in ("happy", "incomplete"):
+                pub = declaration.parent / ".octopus-publication"
+                assert (pub / "active.lock").read_text() == "preserve"
+                assert (pub / "note.json").exists()
             assert all(p.read_text() == payload for p, payload in sentinels.items())
             assert not list((state / "active").glob("*.json"))
             evidence = {"scenario": kind, "result": result["phase"], "lifecycle": life,
@@ -245,13 +306,13 @@ def scenario(kind, helper, runtime):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--swap-helper", type=Path, required=True)
-    parser.add_argument("--scenario", choices=("happy", "smoke-fail", "sigkill"), action="append")
+    parser.add_argument("--scenario", choices=("happy", "smoke-fail", "sigkill", "crash-loop", "incomplete"), action="append")
     args = parser.parse_args()
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user"
     assert os.environ["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path=/run/user/{os.getuid()}/bus"
     assert runtime == Path(f"/run/user/{os.getuid()}/systemd/user")
     runtime.mkdir(parents=True, exist_ok=True)
-    for kind in args.scenario or ("happy", "smoke-fail", "sigkill"):
+    for kind in args.scenario or ("happy", "smoke-fail", "sigkill", "crash-loop", "incomplete"):
         scenario(kind, args.swap_helper.resolve(strict=True), runtime)
 
 

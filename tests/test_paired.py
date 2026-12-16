@@ -199,3 +199,73 @@ class TestPairedCompatibility(unittest.TestCase):
                 self.assertTrue(result["ok"], result)
                 self.assertTrue(all(g["ok"] for g in result["gates"].values()))
                 paired.site_check(p, "smoke_cmd")
+
+    def test_scoped_rollback_declarations_ignore_preserved_publication_artifacts(self):
+        from hashlib import sha256
+        from octopus_guard.paired import Paired
+        from octopus_guard.snapshot import create_snapshot, restore_snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = build_fake_home(base)
+            scope = "registry/interface/world_operator_chat_home"
+            pair = "pair-" + "1" * 20
+            paired = Paired(base / "guard")
+            paired.record_path(pair).parent.mkdir()
+            snapshot = base / "snapshot"
+            create_snapshot(home, snapshot, scopes=[scope], paired_owner=pair)
+            manifest_sha = sha256((snapshot / "manifest.json").read_bytes()).hexdigest()
+            declarative = home / scope / "octopus_os.json"
+            original = declarative.read_bytes()
+            declarative.write_text("{}")
+            publication = home / scope / ".octopus-publication"
+            publication.mkdir()
+            (publication / "active.lock").touch()
+            (publication / "note.json").write_text('{"runtime":true}')
+            restore_snapshot(home, snapshot, scopes=[scope])
+            self.assertEqual(declarative.read_bytes(), original)
+            self.assertTrue((publication / "active.lock").exists())
+            self.assertTrue((publication / "note.json").exists())
+            journal = {"pair_id": pair, "plan": {"home": str(home), "scope": [scope]},
+                       "declarative_manifest": manifest_sha}
+            tx = {"snapshot_dir": str(snapshot)}
+            paired.verify_a_declarations(journal, tx)
+            declarative.write_text('{"unrelated":true}')
+            with self.assertRaisesRegex(GuardError, "differ from A"):
+                paired.verify_a_declarations(journal, tx)
+
+    def test_preswap_requires_distribution_and_successful_cli_smoke(self):
+        from unittest.mock import patch
+        from octopus_guard.bundles import capture_bundle
+        from octopus_guard.paired import Paired
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            staged = base / "candidate"
+            runtime = staged / "app/build/cli/runtime"
+            for d in ("registry/interface", "local-packages/registry/interface",
+                      "local-packages/packages", "local-packages/packs", "bin"):
+                (runtime / d).mkdir(parents=True)
+            for marker in ("registry/.octopus-source.json", "local-packages/registry/.octopus-source.json"):
+                (runtime / marker).write_text("{}")
+            index = staged / "app/cli/index.cjs"
+            index.parent.mkdir()
+            index.write_text("process.exit(3);")
+            for executable in (staged / "octopus", runtime / "bin/octopus"):
+                executable.touch()
+                executable.chmod(0o700)
+            capture_bundle(base / "bundles", "B", staged, ["app", "octopus"])
+            manifest = read_json(base / "bundles/B/manifest.json")
+            j = {"plan": {"node": "/fixture/node", "home": "/fixture/home"}, "deadline": 123}
+            controller = Paired(base / "guard")
+            with patch.object(controller, "manifest", return_value=manifest), \
+                 patch.object(controller, "cmd", side_effect=GuardError("exit 3")) as cli:
+                with self.assertRaisesRegex(GuardError, "staged CLI smoke failed"):
+                    controller.check_staged_distribution(j, staged)
+                self.assertEqual(cli.call_args.args[0], ["/fixture/node", index, "--version"])
+                self.assertEqual(cli.call_args.kwargs["deadline"], 123)
+                (runtime / "registry/interface").rmdir()
+                cli.reset_mock()
+                with self.assertRaisesRegex(ValueError, "directory inventory"):
+                    controller.check_staged_distribution(j, staged)
+                cli.assert_not_called()
