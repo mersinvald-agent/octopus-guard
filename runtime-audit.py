@@ -19,6 +19,7 @@ import time
 
 from octopus_guard.config import atomic_write_bytes, atomic_write_json, systemd_env
 from octopus_guard.systemd import get_unit_status
+from octopus_guard.stalls import diagnose
 from octopus_guard.telegram import send_telegram_alert
 
 GROUP = -1005752643077
@@ -290,9 +291,24 @@ def collect(home, root, previous):
     if report["turn_errors"]:
         problems.append("turn_error")
     problems.extend(sorted(report["incident_counts"]))
+    include_stall_diagnostics(root, report)
     report["status"] = "critical" if critical else "anomaly" if problems else "normal"
     return report
 
+
+
+def include_stall_diagnostics(root, report):
+    problems, critical = report["anomalies"], report["critical"]
+    try:
+        report["stall_diagnostics"] = diagnose(root)
+        if not report["stall_diagnostics"]["ok"]:
+            problems.append("stall_diagnostics_unavailable")
+        for incident in report["stall_diagnostics"]["incidents"]:
+            category = incident["kind"] + ":" + incident["interface"]
+            (critical if incident["severity"] == "crit" else problems).append(category)
+    except (OSError, ValueError):
+        report["stall_diagnostics"] = {"ok": False, "incidents": [], "unavailable": ["scan_failed"]}
+        problems.append("stall_diagnostics_unavailable")
 
 def publish(out, report):
     when = datetime.fromtimestamp(report["period_end_ms"] / 1000, timezone.utc).isoformat()
