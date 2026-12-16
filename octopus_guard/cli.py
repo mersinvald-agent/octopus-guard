@@ -118,6 +118,10 @@ def _build_parser() -> argparse.ArgumentParser:
     paired_rollback.add_argument("pair_id")
     paired_rollback.add_argument("--watchdog", action="store_true", help=argparse.SUPPRESS)
 
+    paired_gc = sub.add_parser("paired-gc", parents=[common], help="Preview or archive a completed pair's swap artifacts")
+    paired_gc.add_argument("pair_id")
+    paired_gc.add_argument("--apply", action="store_true")
+
     # healthcheck
     p_hc = sub.add_parser("healthcheck", parents=[common], help="Reconcile, then check daemon/PID and bounded control readiness")
     p_hc.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
@@ -183,6 +187,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif args.command == "paired-status":
                 res = controller.load(args.pair_id)
                 ok = True
+            elif args.command == "paired-gc":
+                res = controller.gc(args.pair_id, apply=args.apply)
+                ok = res["ok"]
             else:
                 res = controller.rollback(args.pair_id, watchdog=args.watchdog)
                 ok = res.get("watchdog_waiting") or res.get("phase") == "committed" or (

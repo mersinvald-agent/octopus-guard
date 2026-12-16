@@ -157,6 +157,7 @@ generations under new tags before using pre-fix archives for a rollout.
 
 ```text
 octopus-guard paired-rollout --plan PLAN.json [--smoke-cmd COMMAND] [--state-dir DIR] [--json]
+octopus-guard paired-gc PAIR_ID [--apply] [--state-dir DIR] [--json]
 octopus-guard paired-status PAIR_ID [--state-dir DIR] [--json]
 octopus-guard paired-rollback PAIR_ID [--state-dir DIR] [--json]
 ```
@@ -175,7 +176,8 @@ Plan fields:
 | `a`, `b` | Distinct tags; the actual current install must match A's full inventory, modes and bytes. Candidate B supplies the reviewed `safe-self-update.cjs`. |
 | `unit`, `unit_dir` | Target systemd user service. Unless `exec_wrapper` is set, `ExecStart` must name the exact install's `octopus` and explicit Home. Use `$HOME/.config/systemd/user` (shared default guard state) for persistent units, or `$XDG_RUNTIME_DIR/systemd/user` with a disposable `octopus-guard-test-*.service` for a rehearsal. |
 | `packages`, `scope` | Exact package IDs plus every old and new `registry/<kind>/<owner>` and `client/package-state/receipts/<id>.json` scope. The coordinator checks owners against Candidate B's package source and installed receipts. Broad scopes, `state/runs` and `ledger` are not accepted. |
-| `package_status_sha256` | SHA-256 of the reviewed Candidate B `packages status --json` result, canonicalized as UTF-8 `json.dumps(doc, sort_keys=True, separators=(",", ":"))` (Python defaults, no newline). The coordinator repeats the status/dry-run and rejects baseline drift, unexpected skipped operations or a repair set differing from the plan. |
+| `package_status_sha256` | SHA-256 of the reviewed complete Candidate B result in the selected digest mode, canonicalized as UTF-8 `json.dumps(doc, sort_keys=True, separators=(",", ":"))` (Python defaults, no newline). The coordinator rejects baseline drift, unexpected skipped operations or a different repair set. |
+| `package_digest_mode` | Optional: `status` (default; existing full byte-level pin) or `review` (Candidate B's `packages review --json`, requires support). The owner keeps shipped paths, configs, executables, non-collection owners, sources and receipts pinned; only owner-declared collection data may change between reviews. Real `packages sync` still uses full byte-level compare-and-swap preimages. No fallback or automatic re-pinning. |
 | `preflight_cmd`, `smoke_cmd` | Trusted shell checks without embedded credentials. They receive `OCTOPUS_HOME` and the explicit `OCTOPUS_BIN`. Preflight must prove drain, ingress/other writers fenced, and any host-specific prerequisites; it is run twice. Smoke must verify the actual upgraded client/model/tool routes as appropriate, not just process liveness. Both must return zero. |
 | `immutable`, `node`, `ttl` | Optional Home-relative non-secret file SHA-256 map, Node executable outside the install, and forward deadline (seconds, default 900). GNU `timeout` is required. |
 | `exec_wrapper` | Optional object with `path`, `sha256`, and boolean `via_sudo`. The canonical regular file is digest-pinned and must reference the exact Octopus binary and Home (or `HOME=/parent` for `/parent/.octopus`). The user-unit command must be exactly the wrapper, or exactly `/usr/bin/sudo -n <wrapper>` when declared. The coordinator only validates the existing command; it does not invoke sudo itself. |
@@ -186,9 +188,11 @@ Node is passed to verification, readiness and site checks through
 `OCTOPUS_NODE` and a prepended Node directory in `PATH`, including in the
 independent watchdog's user-systemd environment.
 
-The coordinator reserves a scoped snapshot under the ordinary guard lock and
-owns recovery exclusively: the declarative transaction has a later deadline
-and **no independent declarative timer**. Before reserving the transaction or stopping the target, the coordinator verifies
+The coordinator fences competing guard mutations under the guard lock before
+stopping the target. After stop it rechecks the candidate plan and takes the
+scoped snapshot, so the final background memory writes on A are in the rollback
+image. The declarative transaction has a later deadline and **no independent
+declarative timer**. Before stopping the target, the coordinator verifies
 the staged B inventory, distribution roots, package library, executables and
 the staged CLI's `--version`. A persistent calendar watchdog with a frozen
 runner is armed before stopping the target. A recovery calendar
@@ -203,6 +207,22 @@ starts and verifies the target. Scoped restore and verification both leave
 records `rollback_applied` and `service_healthy` separately. If integrity or
 recovery fails before startup, the service is left fenced; inspect the paired
 journal and watchdog service instead of manually starting it.
+
+For a memory-writing Home, run Candidate B's verified helper outside the live
+generation with `packages review --install-dir=/path/to/B --home=/path/to/Home --json`.
+Independently review the output and pin its canonical hash with
+`"package_digest_mode": "review"`. This is not an authorization to accept a
+new code/config fingerprint. The site preflight must still fence any writers
+outside the stopped target. Use `status` for candidates without owner review.
+
+Use `paired-gc PAIR_ID` to preview archival for the newest committed or
+successfully restored pair. `--apply` moves only verified siblings and that
+pair's private staging/work tree under `.octopus-gc-PAIR_ID` alongside the
+install; no files are deleted and neither the service nor Home is modified.
+It requires no active guard or package transaction, a matching journal and
+inventory, and currently passing live gates. Unknown staging or modified
+siblings are refused. Remove the archive later under the site's retention
+policy after inspection; it is not a substitute for a reviewed rollback pair.
 
 The live install's sibling `<install>.staging`, `<install>.prev` and
 `<install>.failed` paths must be absent at entry. Previous and failed

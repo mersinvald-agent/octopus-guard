@@ -394,7 +394,7 @@ class Paired:
     def validate_plan(self, p):
         exact = {"home", "install", "unit", "unit_dir", "bundles", "a", "b", "scope", "packages",
                  "package_status_sha256", "preflight_cmd", "smoke_cmd"}
-        optional = {"immutable", "node", "ttl", "exec_wrapper", "expected_skipped", "ready_timeout"}
+        optional = {"immutable", "node", "ttl", "exec_wrapper", "expected_skipped", "ready_timeout", "package_digest_mode"}
         require(isinstance(p, dict) and exact <= p.keys() <= exact | optional, "invalid paired plan fields")
         p = dict(p)
         for k in ("home", "install", "bundles", "unit_dir"):
@@ -424,6 +424,9 @@ class Paired:
                 "missing receipt scope for a selected package")
         require(isinstance(p["package_status_sha256"], str) and SHA.fullmatch(p["package_status_sha256"]),
                 "pinned package status digest is required")
+        p["package_digest_mode"] = p.get("package_digest_mode", "status")
+        require(p["package_digest_mode"] in ("status", "review"),
+                "package_digest_mode must be status or review")
         for cmd in ("preflight_cmd", "smoke_cmd"):
             require(isinstance(p[cmd], str) and p[cmd].strip(), "missing preflight/smoke command")
         p["ready_timeout"] = p.get("ready_timeout", 75)
@@ -500,8 +503,24 @@ const [modulePath,library,home,...ids]=process.argv.slice(1);
     def check_status_plan(self, j, install):
         p = j["plan"]
         self.verify_scope_owners(j, install)
-        status = self.package_script(j, ("packages", "status"), install=install, forward=True)
-        require(fingerprint(status) == p["package_status_sha256"], "candidate package status differs from reviewed digest")
+        mode = p.get("package_digest_mode", "status")
+        status = self.package_script(j, ("packages", mode), install=install, forward=True)
+        if mode == "review":
+            # Use the pinned candidate's package owner, not a guard-side digest
+            # exemption. Never fall back to status if review is unsupported.
+            candidates = status.get("packages")
+            require(isinstance(candidates, list) and all(
+                isinstance(row, dict)
+                and isinstance(row.get("expected"), dict)
+                and isinstance(row["expected"].get("reviewDigest"), str)
+                and SHA.fullmatch(row["expected"]["reviewDigest"])
+                and "installedDigest" not in row["expected"]
+                and not row.get("error")
+                and row.get("action") != "blocked"
+                for row in candidates)
+                and set(p["packages"]) <= {row["id"] for row in candidates},
+                "invalid candidate package review contract")
+        require(fingerprint(status) == p["package_status_sha256"], "candidate package status/review differs from reviewed digest")
         require(isinstance(status.get("baseline"), list) and all(
                     row.get("state") == "current" for row in status["baseline"]),
                 "candidate package baseline reports drift")
@@ -628,7 +647,7 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.journal(j, "rollback_binary_restored")
                 if tx:
                     if "declarative_manifest" not in j:
-                        require(previous == "reserving", "paired snapshot digest missing after forward mutation")
+                        require(previous in {"reserving", "reserving_stopped"}, "paired snapshot digest missing after forward mutation")
                         # Crash between fenced begin and recording its result:
                         # no forward mutation has yet been enabled.
                         self.journal(j, "rollback_binary_restored", tx_id=tx["tx_id"],
@@ -667,6 +686,76 @@ require(modulePath).recoverLocalPackageTransactions({
         with self.locked():
             j = self.load(pair_id)
             return self.rollback_locked(j, "watchdog" if watchdog else "manual")
+
+    def gc(self, pair_id, *, apply=False):
+        """Archive owned swap artifacts; never delete or edit a generation."""
+        with self.locked(nonblocking=True):
+            j = self.load(pair_id)
+            p = j["plan"]
+            live = safe_path(p["install"])
+            g = self.guard(p)
+            with g._locked():
+                require(not any(g.active_dir.glob("*.json")), "active guard transaction")
+                require(j["phase"] in TERMINAL and j.get("service_healthy") is True,
+                        "pair is not terminal and healthy")
+                for f in self.pairs.glob("pair-*/journal.json"):
+                    other = read_json(f)
+                    require(other["phase"] in TERMINAL, "another pair is unfinished")
+                    if other["pair_id"] != pair_id and other["plan"]["install"] == p["install"]:
+                        require(other["history"][0]["ts"] < j["history"][0]["ts"],
+                                "GC requires the newest pair for this install")
+                self.no_transactions(p)
+                self.verify_exec_start(p)
+                unit = self.unit_status(p["unit"])
+                require(unit.get("ActiveState") == "active" and int(unit.get("MainPID", 0)) > 0,
+                        "target unit is not active")
+                require(run_verify(home=Path(p["home"]), octopus_bin=str(live / "octopus"),
+                                   extra_env=node_env(p))["ok"], "target health gates failed")
+                inventory(live, self.manifest(j, "b" if j["phase"] == "committed" else "a"))
+                require(self.unit_status(p["unit"]).get("MainPID") == unit["MainPID"],
+                        "target changed during GC verification")
+                work = live.parent / (".octopus-" + pair_id)
+                require(Path(j["work"]) == work, "unexpected paired work path")
+                archive = live.parent / (".octopus-gc-" + pair_id)
+                candidates = []
+                staging = live.with_name(live.name + ".staging")
+                require(not staging.exists() and not staging.is_symlink(),
+                        "unowned staging sibling; investigate before GC")
+                for suffix, side in ((".prev", "a"), (".failed", "b")):
+                    entry = live.with_name(live.name + suffix)
+                    if entry.exists() or entry.is_symlink():
+                        seen = {row["phase"] for row in j["history"]}
+                        require(("swapped" in seen or "swapping" in seen)
+                                and (suffix != ".failed" or j.get("rollback_applied") is True),
+                                "swap sibling has no matching journal phase")
+                        inventory(entry, self.manifest(j, side))
+                        candidates.append(entry)
+                if work.exists() or work.is_symlink():
+                    require(work.is_dir() and not work.is_symlink() and work.stat().st_uid == os.getuid()
+                            and stat.S_IMODE(work.stat().st_mode) == 0o700, "unsafe paired work directory")
+                    candidates.append(work)
+                result = {"ok": True, "pair_id": pair_id, "archive": str(archive),
+                          "paths": [str(x) for x in candidates], "applied": False}
+                if not apply or not candidates:
+                    return result
+                require(not archive.is_symlink(), "unsafe paired archive")
+                if archive.exists():
+                    require(j.get("gc_archive") == str(archive) and archive.is_dir()
+                            and archive.stat().st_uid == os.getuid()
+                            and stat.S_IMODE(archive.stat().st_mode) == 0o700, "unowned paired archive")
+                else:
+                    self.journal(j, j["phase"], gc_archive=str(archive))
+                    archive.mkdir(mode=0o700)
+                    sync_dir(archive.parent)
+                for entry in candidates:
+                    dest = archive / entry.name
+                    require(not dest.exists() and not dest.is_symlink(), "paired archive destination occupied")
+                for entry in candidates:
+                    entry.rename(archive / entry.name)
+                    sync_dir(archive)
+                    sync_dir(entry.parent)
+                self.journal(j, j["phase"], gc_completed_at=iso_utc())
+                return {**result, "applied": True}
 
     def verify_exec_start(self, p):
         command = self.ctl("show", p["unit"], "-p", "ExecStart", "--value")
@@ -729,19 +818,19 @@ require(modulePath).recoverLocalPackageTransactions({
                     self.verify_exec_start(p)
                 self.no_transactions(p)
                 self.pins(p)
-                # Reserve declarative ownership while the target is still
-                # running but drained, so a competing guard transaction can't
-                # slip in between stopping the target and taking the snapshot.
-                self.journal(j, "reserving")
+                with guard._locked():
+                    require(not any(guard.active_dir.glob("*.json")), "another guard transaction is active")
+                    self.journal(j, "stopping")
+                self.stop(j)
+                self.journal(j, "stopped")
+                self.check_status_plan(j, work / "B/files")
+                self.journal(j, "reserving_stopped")
                 tx = guard.begin(home=home, ttl=p["ttl"] + 180, scopes=p["scope"], no_timer=True,
                                  no_restart=True, no_alert=True, reason="paired rollout " + pair, paired_owner=pair)
                 snapshot = Path(tx["snapshot_dir"])
                 sync_tree(snapshot)
                 self.journal(j, "snapshotted", tx_id=tx["tx_id"],
                              declarative_manifest=_sha(snapshot / "manifest.json"))
-                self.journal(j, "stopping")
-                self.stop(j)
-                self.journal(j, "stopped")
                 tx = self.tx(j)
                 self.verify_a_declarations(j, tx)
                 self.no_transactions(p)

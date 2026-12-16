@@ -269,3 +269,30 @@ class TestPairedCompatibility(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "directory inventory"):
                     controller.check_staged_distribution(j, staged)
                 cli.assert_not_called()
+
+
+
+def test_owner_package_review_remains_strict(tmp_path, monkeypatch):
+    from octopus_guard.paired import Paired, fingerprint
+    from octopus_guard.guard import GuardError
+    import pytest
+    runner = Paired(tmp_path / "state")
+    monkeypatch.setattr(runner, "verify_scope_owners", lambda *args: None)
+    pkg = "driver.system_room"
+    review = dict(packages=[dict(id=pkg, action="repair", error="", expected={
+        "reviewDigest": "a"*64, "receiptDigest": "b"*64, "sourceDigest": "c"*64})], baseline=[])
+    def script(j, command, *args, **kw):
+        if command == ("packages", "review"):
+            return review
+        assert command == ("packages", "sync") and "--dry-run" in args
+        return dict(applied=False, repair=[pkg], skipped=[])
+    monkeypatch.setattr(runner, "package_script", script)
+    plan = {"packages": [pkg], "package_digest_mode": "review", "package_status_sha256": fingerprint(review)}
+    assert runner.check_status_plan({"plan": plan}, tmp_path)[1] == "--only=" + pkg
+    row = review["packages"][0]
+    row["expected"]["reviewDigest"] = "d"*64
+    with pytest.raises(GuardError, match="differs"):
+        runner.check_status_plan({"plan": plan}, tmp_path)
+    row["expected"] = {"installedDigest": "a"*64}
+    with pytest.raises(GuardError, match="review contract"):
+        runner.check_status_plan({"plan": plan}, tmp_path)

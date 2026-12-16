@@ -277,6 +277,25 @@ def scenario(kind, helper, runtime):
                 assert (pub / "note.json").exists()
             assert all(p.read_text() == payload for p, payload in sentinels.items())
             assert not list((state / "active").glob("*.json"))
+            if kind == "happy":
+                gc = [GUARD, "paired-gc", result["pair_id"], "--state-dir", state]
+                prev = install.with_suffix(".prev")
+                work = Path(result["work"])
+                preview = json.loads(invoke(gc).stdout)
+                assert not preview["applied"] and prev.exists() and work.exists()
+                active = state / "active" / "fixture.json"
+                put(active, "{}")
+                assert invoke([*gc, "--apply"], check=False).returncode == 1
+                active.unlink()
+                (prev / "unexpected").write_text("unknown")
+                assert invoke([*gc, "--apply"], check=False).returncode == 1
+                (prev / "unexpected").unlink()
+                archive = json.loads(invoke([*gc, "--apply"]).stdout)
+                assert archive["applied"] and not prev.exists() and not work.exists()
+                assert (Path(archive["archive"]) / prev.name / "generation").read_text() == "A"
+                assert not json.loads(invoke([*gc, "--apply"]).stdout)["applied"]
+                assert ctl("is-active", unit) == "active"
+                assert life == (root / "lifecycle").read_text().splitlines()
             evidence = {"scenario": kind, "result": result["phase"], "lifecycle": life,
                         "phases": [ev["phase"] for ev in result["history"]],
                         "rollback_applied": result.get("rollback_applied"),
