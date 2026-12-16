@@ -130,3 +130,16 @@ creates a verified offline generation without modifying or restarting
 the installation. Activation is an explicit deployment step: stop consumers
 and use the host's supported installation/switch procedure, then check
 readiness. A bundle is not a declarative transaction or a ledger backup.
+
+### Six-hour runtime audit
+
+On installations with the local `octopus-turn-error-watch` collector, copy
+`systemd/octopus-runtime-audit.{service,timer}` to the user systemd unit directory
+and enable the timer. It runs at 00:00, 06:00, 12:00 and 18:00 UTC and catches a
+missed calendar event on activation. The collector queries the local ledger
+read-only and writes `audit-reports/latest.md` and `latest.json` beside the script.
+It keeps local-only peer timing metrics separate from alert-worthy incidents.
+
+Run `python3 -B runtime-audit.py` for a manual report without notifications;
+`--dry-run` also skips report writes. Only the scheduled `--notify` invocation
+can send a deduplicated Telegram alert on critical findings.

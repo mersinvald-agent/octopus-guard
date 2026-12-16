@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Octopus runtime audit at six-hour UTC intervals
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00 UTC
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Octopus six-hour runtime audit (zero tokens)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/.local/share/octopus-guard/runtime-audit.py --notify
+TimeoutStartSec=180
+UMask=0077
+NoNewPrivileges=true
