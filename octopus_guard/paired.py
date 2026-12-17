@@ -456,8 +456,8 @@ class Paired:
         for cmd in ("preflight_cmd", "smoke_cmd"):
             require(isinstance(p[cmd], str) and p[cmd].strip(), "missing preflight/smoke command")
         p["ready_timeout"] = p.get("ready_timeout", 75)
-        require(type(p["ready_timeout"]) is int and 30 <= p["ready_timeout"] <= 300,
-                "ready_timeout must be 30..300 seconds")
+        require(type(p["ready_timeout"]) is int and 30 <= p["ready_timeout"] <= 900,
+                "ready_timeout must be 30..900 seconds")
         p["expected_skipped"] = [
             {"id": pkg, "action": action}
             for pkg, action in skipped_pairs(p.get("expected_skipped", []), packages, plan=True)

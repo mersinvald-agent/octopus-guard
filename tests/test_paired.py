@@ -146,9 +146,9 @@ class TestPairedCompatibility(unittest.TestCase):
                  "preflight_cmd": "true", "smoke_cmd": "true"}
             paired = Paired(base / "guard")
             self.assertEqual(paired.validate_plan(p)["ready_timeout"], 75)
-            for limit in (30, 120, 300):
+            for limit in (30, 120, 300, 600, 900):
                 self.assertEqual(paired.validate_plan({**p, "ready_timeout": limit})["ready_timeout"], limit)
-            for bad in (29, 301, True, "120", 75.5, None):
+            for bad in (29, 901, True, "120", 75.5, None):
                 with self.subTest(value=bad), self.assertRaisesRegex(GuardError, "ready_timeout"):
                     paired.validate_plan({**p, "ready_timeout": bad})
             clock = [100]
