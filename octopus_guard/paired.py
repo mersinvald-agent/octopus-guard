@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -10,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -17,6 +19,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .blake3 import blake3_hex
 from .bundles import _entry, _file, _sha, _tag, stage_bundle, verify_bundle, verify_inventory as inventory
 from .config import atomic_write_bytes, atomic_write_json, default_state_dir, ensure_secure_dir, iso_utc, read_json, systemd_env
 from .gates import check_status, run_verify
@@ -33,6 +36,12 @@ SCOPE = re.compile(rf"(?:registry/{ID}/{ID}|client/package-state/receipts/{ID}\.
 SHA = re.compile(r"[0-9a-f]{64}")
 HELPER = "app/scripts/safe-self-update.cjs"
 PKG_ROOT = "client/package-state/transactions"
+WRITER_ANCHOR_BIN = "app/build/cli/runtime/bin/octopus-writer-anchor"
+WRITER_ANCHOR_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
+HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+WRITER_ANCHOR_DEFAULT_TIMEOUT = 600
+WRITER_ANCHOR_MIN_TIMEOUT = 30
+WRITER_ANCHOR_MAX_TIMEOUT = 1800
 
 
 
@@ -128,6 +137,97 @@ def verify_skipped(p, result):
     expected = skipped_pairs(p.get("expected_skipped", []), p["packages"], plan=True)
     actual = skipped_pairs(result.get("skipped"), p["packages"])
     require(actual == expected, "unexpected skipped packages or actions")
+
+
+def _stderr_tail(text: str, *, max_lines: int = 20, max_chars: int = 1000) -> str:
+    if not text:
+        return ""
+    lines = text.splitlines()
+    tail = "\n".join(lines[-max_lines:]).strip()
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
+def validate_writer_anchors(entries):
+    require(isinstance(entries, list), "writer_anchors must be a list")
+    normalized = []
+    seen_interfaces = set()
+    required_keys = {"interface", "run_id"}
+    allowed_keys = {"interface", "run_id", "timeout_seconds"}
+    for item in entries:
+        require(
+            isinstance(item, dict) and required_keys <= item.keys() <= allowed_keys,
+            "invalid writer_anchors entry",
+        )
+        iface = item["interface"]
+        run_id = item["run_id"]
+        require(
+            isinstance(iface, str) and WRITER_ANCHOR_ID.fullmatch(iface) is not None,
+            "invalid writer_anchors interface",
+        )
+        require(
+            isinstance(run_id, str) and WRITER_ANCHOR_ID.fullmatch(run_id) is not None,
+            "invalid writer_anchors run_id",
+        )
+        require(iface not in seen_interfaces, f"duplicate writer_anchors interface: {iface}")
+        seen_interfaces.add(iface)
+        timeout_seconds = item.get("timeout_seconds", WRITER_ANCHOR_DEFAULT_TIMEOUT)
+        require(
+            type(timeout_seconds) is int
+            and WRITER_ANCHOR_MIN_TIMEOUT <= timeout_seconds <= WRITER_ANCHOR_MAX_TIMEOUT,
+            f"writer_anchors timeout_seconds must be {WRITER_ANCHOR_MIN_TIMEOUT}..{WRITER_ANCHOR_MAX_TIMEOUT} seconds",
+        )
+        normalized.append({
+            "interface": iface,
+            "run_id": run_id,
+            "timeout_seconds": timeout_seconds,
+        })
+    return normalized
+
+
+def writer_anchor_seal_key(interface: str) -> str:
+    require(
+        isinstance(interface, str) and WRITER_ANCHOR_ID.fullmatch(interface) is not None,
+        "invalid writer_anchors interface",
+    )
+    return blake3_hex(interface.encode("utf-8"))
+
+
+def writer_anchor_seal_path(home: Path | str, interface: str) -> Path:
+    return Path(home) / "interfaces" / ".life-ownership" / f"{writer_anchor_seal_key(interface)}.seal"
+
+
+def read_writer_anchor_seal(home: Path | str, interface: str) -> str | None:
+    home_path = Path(home)
+    interfaces_dir = home_path / "interfaces"
+    if interfaces_dir.is_symlink():
+        raise GuardError(f"interfaces directory must not be a symlink: {interfaces_dir}")
+    ownership_dir = interfaces_dir / ".life-ownership"
+    if ownership_dir.is_symlink():
+        raise GuardError(f"life-ownership directory must not be a symlink: {ownership_dir}")
+    if ownership_dir.exists() and not ownership_dir.is_dir():
+        raise GuardError(f"life-ownership path is not a directory: {ownership_dir}")
+    seal_path = writer_anchor_seal_path(home_path, interface)
+    try:
+        fd = os.open(seal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise GuardError(f"writer anchor seal must not be a symlink: {seal_path}") from None
+        raise GuardError(f"failed to open writer anchor seal {seal_path}: {exc}") from None
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode), f"writer anchor seal is not a regular file: {seal_path}")
+        raw = stream.read(65)
+    require(len(raw) == 64, f"writer anchor seal must be exactly 64 hex bytes: {seal_path}")
+    try:
+        digest = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise GuardError(f"writer anchor seal is not valid ASCII hex: {seal_path}") from None
+    require(HEX64.fullmatch(digest) is not None, f"writer anchor seal is not valid 64-hex digest: {seal_path}")
+    return digest
 
 
 def node_env(p):
@@ -226,13 +326,67 @@ class Paired:
             try:
                 out, _ = proc.communicate(timeout=timeout + 3)
             except subprocess.TimeoutExpired:
-                import signal
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.communicate()
                 raise GuardError(f"command timeout: {Path(str(argv[0])).name}") from None
             require(proc.returncode == 0, f"command failed: {Path(str(argv[0])).name} ({proc.returncode})")
             return out
+
+    def _run_writer_anchor_cmd(self, argv, *, timeout, deadline=None, extra_env=None):
+        effective_timeout = float(timeout)
+        if deadline is not None:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return {
+                    "ok": False,
+                    "returncode": None,
+                    "timed_out": True,
+                    "stdout": "",
+                    "stderr": "paired forward deadline expired",
+                }
+            effective_timeout = min(effective_timeout, remaining)
+        env = systemd_env()
+        if extra_env:
+            env.update(extra_env)
+        timeout_bin = shutil.which("timeout")
+        require(timeout_bin is not None, "GNU timeout is required to fence child processes")
+        original = [str(a) for a in argv]
+        bounded = [timeout_bin, "--kill-after=2s", f"{max(.01, effective_timeout):.3f}s", *original]
+        started = time.monotonic()
+        with subprocess.Popen(
+            bounded,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+            pass_fds=(self.fd,) if self.fd is not None else (),
+        ) as proc:
+            try:
+                out, err = proc.communicate(timeout=effective_timeout + 3)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                out, err = proc.communicate()
+                return {
+                    "ok": False,
+                    "returncode": proc.returncode,
+                    "timed_out": True,
+                    "stdout": out or "",
+                    "stderr": err or "command timeout",
+                }
+            elapsed = time.monotonic() - started
+            timed_out = proc.returncode == 124 or (
+                proc.returncode == 137 and elapsed >= max(0.0, effective_timeout - 0.5)
+            )
+            return {
+                "ok": proc.returncode == 0 and not timed_out,
+                "returncode": proc.returncode,
+                "timed_out": timed_out,
+                "stdout": out or "",
+                "stderr": err or "",
+            }
 
     def ctl(self, *args, **kw):
         return self.cmd(["systemctl", "--user", *args], **kw)
@@ -420,7 +574,8 @@ class Paired:
     def validate_plan(self, p):
         exact = {"home", "install", "unit", "unit_dir", "bundles", "a", "b", "scope", "packages",
                  "package_status_sha256", "preflight_cmd", "smoke_cmd"}
-        optional = {"immutable", "node", "ttl", "exec_wrapper", "expected_skipped", "ready_timeout", "package_digest_mode"}
+        optional = {"immutable", "node", "ttl", "exec_wrapper", "expected_skipped",
+                    "ready_timeout", "package_digest_mode", "writer_anchors"}
         require(isinstance(p, dict) and exact <= p.keys() <= exact | optional, "invalid paired plan fields")
         p = dict(p)
         for k in ("home", "install", "bundles", "unit_dir"):
@@ -462,6 +617,9 @@ class Paired:
             {"id": pkg, "action": action}
             for pkg, action in skipped_pairs(p.get("expected_skipped", []), packages, plan=True)
         ]
+        p["writer_anchors"] = (
+            validate_writer_anchors(p["writer_anchors"]) if "writer_anchors" in p else []
+        )
         p["ttl"] = p.get("ttl", 900)
         require(type(p["ttl"]) is int and 5 <= p["ttl"] <= 3600, "TTL must be 5..3600 seconds")
         p["node"] = str(safe_path(str(Path(p.get("node") or shutil.which("node") or "").resolve())))
@@ -518,6 +676,12 @@ const [modulePath,library,home,...ids]=process.argv.slice(1);
             _file(staged, rel)
         for rel in ("octopus", f"{runtime}/bin/octopus"):
             require(os.access(_file(staged, rel), os.X_OK), f"staged executable is not runnable: {rel}")
+        if p.get("writer_anchors"):
+            try:
+                anchor_bin = _file(staged, WRITER_ANCHOR_BIN)
+            except (ValueError, OSError):
+                raise GuardError(f"staged distribution missing executable: {WRITER_ANCHOR_BIN}") from None
+            require(os.access(anchor_bin, os.X_OK), f"staged executable is not runnable: {WRITER_ANCHOR_BIN}")
         index = _file(staged, "app/cli/index.cjs")
         try:
             self.cmd([p["node"], index, "--version"], timeout=30, deadline=j["deadline"],
@@ -525,6 +689,148 @@ const [modulePath,library,home,...ids]=process.argv.slice(1);
                                 "OCTOPUS_BIN": str(staged / "octopus")})
         except GuardError as exc:
             raise GuardError(f"staged CLI smoke failed: {exc}") from None
+
+    def check_writer_anchors_preflight(self, j):
+        anchors = j["plan"].get("writer_anchors") or []
+        if not anchors:
+            return
+        home = Path(j["plan"]["home"])
+        interfaces_dir = home / "interfaces"
+        require(
+            interfaces_dir.is_dir() and not interfaces_dir.is_symlink(),
+            f"missing or invalid interfaces directory: {interfaces_dir}",
+        )
+        for item in anchors:
+            iface = item["interface"]
+            iface_dir = interfaces_dir / iface
+            require(
+                iface_dir.is_dir() and not iface_dir.is_symlink(),
+                f"writer_anchors interface directory missing or symlink: {iface}",
+            )
+            read_writer_anchor_seal(home, iface)
+
+    def run_writer_anchors(self, j):
+        p = j["plan"]
+        anchors = p.get("writer_anchors") or []
+        if not anchors:
+            return []
+        marker = self.paths(j)[3]
+        require(marker.is_file(), "stop fence must be active during writer_anchors")
+        unit_state = self.unit_status(p["unit"])
+        require(
+            unit_state.get("MainPID") == "0" and unit_state.get("ActiveState") in {"inactive", "failed"},
+            "target service must remain stopped during writer_anchors",
+        )
+        live = Path(p["install"])
+        home = Path(p["home"])
+        anchor_bin = _file(live, WRITER_ANCHOR_BIN)
+        require(os.access(anchor_bin, os.X_OK), f"live executable is not runnable: {WRITER_ANCHOR_BIN}")
+        expected_sha = self.manifest(j, "b")["files"].get(WRITER_ANCHOR_BIN, {}).get("sha256")
+        require(
+            expected_sha is not None and _sha(anchor_bin) == expected_sha,
+            "writer anchor binary differs from candidate manifest",
+        )
+
+        results = []
+        for item in anchors:
+            iface = item["interface"]
+            run_id = item["run_id"]
+            timeout_seconds = item["timeout_seconds"]
+            prev_digest = read_writer_anchor_seal(home, iface)
+            action = "rotate" if prev_digest is not None else "issue"
+            argv = [str(anchor_bin), action, str(home), iface, run_id]
+            if prev_digest is not None:
+                argv.append(prev_digest)
+            t0 = time.monotonic()
+            proc_res = self._run_writer_anchor_cmd(
+                argv,
+                timeout=timeout_seconds,
+                deadline=j["deadline"],
+                extra_env=node_env(p) if p.get("node") else None,
+            )
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+            stderr_tail = _stderr_tail(proc_res["stderr"])
+            if not proc_res["ok"]:
+                if proc_res["timed_out"] and not stderr_tail:
+                    stderr_tail = f"timeout after {timeout_seconds}s"
+                results.append({
+                    "interface": iface,
+                    "run_id": run_id,
+                    "action": action,
+                    "prev_digest": prev_digest,
+                    "new_digest": None,
+                    "elapsed_ms": elapsed_ms,
+                    "ok": False,
+                    "stderr_tail": stderr_tail,
+                })
+                self.journal(j, "anchoring", writer_anchors_results=list(results))
+                if proc_res["timed_out"]:
+                    raise GuardError(f"writer_anchor {action} timed out for {iface}")
+                raise GuardError(
+                    f"writer_anchor {action} failed for {iface} (exit {proc_res['returncode']})"
+                )
+
+            try:
+                new_digest = read_writer_anchor_seal(home, iface)
+            except GuardError as exc:
+                results.append({
+                    "interface": iface,
+                    "run_id": run_id,
+                    "action": action,
+                    "prev_digest": prev_digest,
+                    "new_digest": None,
+                    "elapsed_ms": elapsed_ms,
+                    "ok": False,
+                    "stderr_tail": _stderr_tail(str(exc) + ("\n" + stderr_tail if stderr_tail else "")),
+                })
+                self.journal(j, "anchoring", writer_anchors_results=list(results))
+                raise GuardError(f"writer_anchor {action} left invalid seal for {iface}: {exc}") from None
+
+            if new_digest is None:
+                results.append({
+                    "interface": iface,
+                    "run_id": run_id,
+                    "action": action,
+                    "prev_digest": prev_digest,
+                    "new_digest": None,
+                    "elapsed_ms": elapsed_ms,
+                    "ok": False,
+                    "stderr_tail": _stderr_tail(
+                        "seal file missing after exit 0" + ("\n" + stderr_tail if stderr_tail else "")
+                    ),
+                })
+                self.journal(j, "anchoring", writer_anchors_results=list(results))
+                raise GuardError(f"writer_anchor {action} did not write seal for {iface}")
+
+            stdout_lines = [line.strip() for line in proc_res["stdout"].splitlines() if line.strip()]
+            if stdout_lines and stdout_lines[-1] != new_digest:
+                results.append({
+                    "interface": iface,
+                    "run_id": run_id,
+                    "action": action,
+                    "prev_digest": prev_digest,
+                    "new_digest": new_digest,
+                    "elapsed_ms": elapsed_ms,
+                    "ok": False,
+                    "stderr_tail": _stderr_tail(
+                        f"stdout digest {stdout_lines[-1]!r} does not match seal {new_digest!r}"
+                        + ("\n" + stderr_tail if stderr_tail else "")
+                    ),
+                })
+                self.journal(j, "anchoring", writer_anchors_results=list(results))
+                raise GuardError(f"writer_anchor {action} stdout digest mismatch for {iface}")
+
+            results.append({
+                "interface": iface,
+                "run_id": run_id,
+                "action": action,
+                "prev_digest": prev_digest,
+                "new_digest": new_digest,
+                "elapsed_ms": elapsed_ms,
+                "ok": True,
+            })
+            self.journal(j, "anchoring", writer_anchors_results=list(results))
+        return results
 
     def check_status_plan(self, j, install):
         p = j["plan"]
@@ -666,7 +972,7 @@ require(modulePath).recoverLocalPackageTransactions({
                 inventory(live, a)
                 sync_dir(live.parent)
                 staging = live.with_name(live.name + ".staging")
-                if previous in {"swapping", "swapped", "syncing", "synced", "started", "verified"} and staging.exists():
+                if previous in {"swapping", "swapped", "syncing", "synced", "anchoring", "anchored", "started", "verified"} and staging.exists():
                     inventory(staging, self.manifest(j, "b"))
                     staging.rename(work / ("stopped-staging-" + secrets.token_hex(6)))
                     sync_dir(live.parent)
@@ -839,6 +1145,7 @@ require(modulePath).recoverLocalPackageTransactions({
             self.journal(j, "prepared")
             try:
                 self.check_staged_distribution(j, work / "B/files")
+                self.check_writer_anchors_preflight(j)
                 self.check_status_plan(j, work / "B/files")
                 self.arm(j)
                 self.site_check(p, "preflight_cmd", deadline=j["deadline"])
@@ -885,6 +1192,10 @@ require(modulePath).recoverLocalPackageTransactions({
                 self.pins(p)
                 self.sync_declarations(p)
                 self.journal(j, "synced")
+                if p.get("writer_anchors"):
+                    self.journal(j, "anchoring", writer_anchors_results=[])
+                    anchor_results = self.run_writer_anchors(j)
+                    self.journal(j, "anchored", writer_anchors_results=anchor_results)
                 self.start(j)
                 self.journal(j, "started")
                 self.wait_ready(j, forward=True)
