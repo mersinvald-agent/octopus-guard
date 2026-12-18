@@ -34,7 +34,7 @@ Zero external dependencies — pure Python 3 standard library.
    opts in for all run files within scope. Use either opt-in only when the run has not
    advanced in the ledger since the snapshot. The timer never sets `--include-live-runs`.
 
-5. **`healthcheck`** runs `status` + `doctor` + declarative JSON checks on a 3-minute systemd timer. After 2 consecutive failures with no active transaction, it sends a rate-limited (15 min) 0-token Telegram alert with the recovery command `octopus-guard rollback latest`, and sends a recovery notice once healthy again.
+5. **`healthcheck`** runs `reconcile`, checks `octopus.service` / MainPID, bounded `octopus status --json`, and read-only `provider_health` diagnostics (Home crash-loop detection, `ledger-cursor.json` lag detection, and `deferred-provider-turn` poison-pill detection) on a 3-minute systemd timer. After 2 consecutive failures with no active transaction, it sends a rate-limited (15 min) 0-token Telegram alert, and sends a recovery notice once healthy again.
 
 ## Usage
 
@@ -292,3 +292,45 @@ actual attempts to the configured Telegram Ops destination, topic 7.
 Guard cannot make native Stop an atomic compare-and-stop against arbitrary
 concurrent Octopus inputs. Enable automation only for explicitly approved
 runs; test the mount, client scope and Stop behavior in an isolated canary.
+
+## Provider coma / poison-pill healthcheck & quarantine
+
+`octopus-guard healthcheck` (and read-only diagnostics in `octopus-guard reconcile`)
+includes a read-only `provider_health` gate covering three failure modes that
+`octopus status --json` alone can miss:
+
+1. **`provider_crash_loop`** — inspects `interfaces/<provider>/interface-life.stderr.<unix_ns>.<pid>.<counter>.log`
+   within a sliding window (`--crash-window`, default `3600s`). Triggers for Home
+   providers (`world_provider_*_home_*`) on `>= 3` distinct PIDs (`--crash-pid-threshold`),
+   `>= 2` fatal stderr logs, or a fatal error in the latest stderr log (`provider failed`,
+   `provider could not resume queued movement`, `exited with`, `panic`, `FailedClosed`, etc.).
+   With `--all-providers`, non-Home worker providers are also checked and require fatal
+   matches so normal idle turn recycles do not false-alarm.
+2. **`provider_cursor_lag`** — compares `interfaces/<provider>/ledger-cursor.json`
+   (`seq` / `next_seq` and mtime) against the last ~64 KiB tail of `ledger/movements.jsonl`
+   (never scanning the full ledger) and read-only `ledger-index.sqlite` (`mode=ro`).
+   Triggers only when cursor age `>= 900s` (`--cursor-lag-age`) **and** either
+   unconsumed movements addressed to that interface have waited `>= 900s`, or sequence lag
+   `>= 200` (`--cursor-lag-seq`) is corroborated by an active `deferred-provider-turn` or
+   `provider_crash_loop`. Healthy idle or retired Home interfaces with zero pending
+   addressed movements do not false-alarm.
+3. **`deferred_turn_poison_pill`** — scans `interfaces/world_provider_*/deferred-provider-turn/<seq>.json`.
+   Triggers immediately (`crit`) if a matching terminal `turn.error` (`will_retry: false`,
+   `source_movement_seq == seq`) already exists in read-only `ledger-index.sqlite`,
+   `emitted/turn_error-*.artifact.json`, or the `movements.jsonl` tail; or if an entry
+   remains stuck on disk longer than `--deferred-age` (default `300s`) without an active
+   long-running turn in progress.
+
+`healthcheck` is strictly read-only and never deletes or moves deferred-turn files.
+To quarantine confirmed poison-pill files (`terminal_error_found: true`) safely:
+
+```sh
+# Dry-run preview (default; creates no files or locks)
+octopus-guard quarantine-poison-pills --json
+
+# Apply (requires stopped target provider and no active guard/paired transaction)
+octopus-guard quarantine-poison-pills --apply --json
+```
+
+`--apply` moves only confirmed poison-pill files atomically into
+`<home>/tmp/quarantined-deferred-provider-turn/<interface>-<seq>.json`.

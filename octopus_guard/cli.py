@@ -19,6 +19,14 @@ from .config import (
     default_state_dir,
 )
 from .guard import GuardError, OctopusGuard
+from .provider_health import (
+    DEFAULT_CRASH_PID_THRESHOLD,
+    DEFAULT_CRASH_WINDOW_SECONDS,
+    DEFAULT_CURSOR_LAG_AGE_SECONDS,
+    DEFAULT_CURSOR_LAG_SEQ_THRESHOLD,
+    DEFAULT_DEFERRED_AGE_SECONDS,
+    quarantine_poison_pills,
+)
 from .snapshot import SnapshotError
 from .telegram import telegram_self_test, send_telegram_alert
 from .bundles import capture_bundle, verify_bundle, stage_bundle
@@ -101,6 +109,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     reconcile = sub.add_parser("reconcile", parents=[common], help="Recover expired transactions and rearm missing timers")
     reconcile.add_argument("--no-alert", action="store_true", help="Suppress direct rollback notifications")
+    reconcile.add_argument("--home", type=Path, default=None, help=f"Octopus home directory for read-only provider diagnostics (default: {default_octopus_home()})")
     sub.add_parser("alert-self-test", parents=[common], help="Check Telegram destination and credential metadata without sending")
     for command in ("binary-snapshot", "verify-bundle", "binary-stage"):
         p = sub.add_parser(command, parents=[common])
@@ -140,8 +149,33 @@ def _build_parser() -> argparse.ArgumentParser:
             stall.add_argument("--notify", action="store_true", help="Report attempted Stop to Ops topic 7")
             stall.add_argument("--timeout", type=int, default=145)
 
+    p_qpp = sub.add_parser(
+        "quarantine-poison-pills",
+        parents=[common],
+        help="Preview (dry-run) or move confirmed terminal-error deferred-provider-turn poison pills into quarantine",
+    )
+    p_qpp.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
+    p_qpp.add_argument(
+        "--interface",
+        action="append",
+        default=[],
+        metavar="IFACE",
+        help="Restrict scan/quarantine to exact world_provider_* interface ID(s) (repeatable)",
+    )
+    p_qpp.add_argument(
+        "--deferred-age",
+        type=int,
+        default=DEFAULT_DEFERRED_AGE_SECONDS,
+        help=f"Age threshold in seconds for deferred-provider-turn reporting (default: {DEFAULT_DEFERRED_AGE_SECONDS})",
+    )
+    p_qpp.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually move confirmed poison-pill files (requires stopped target provider and no active guard transaction)",
+    )
+
     # healthcheck
-    p_hc = sub.add_parser("healthcheck", parents=[common], help="Reconcile, then check daemon/PID and bounded control readiness")
+    p_hc = sub.add_parser("healthcheck", parents=[common], help="Reconcile, then check daemon/PID, control readiness, and provider health")
     p_hc.add_argument("--home", type=Path, default=None, help=f"Octopus home directory (default: {default_octopus_home()})")
     p_hc.add_argument("--no-alert", action="store_true", help="Suppress Telegram alert delivery")
     p_hc.add_argument(
@@ -155,6 +189,41 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=int(os.environ.get("OCTOPUS_GUARD_ALERT_COOLDOWN_SEC", DEFAULT_ALERT_COOLDOWN_SECONDS)),
         help=f"Minimum seconds between repeated alerts (default: {DEFAULT_ALERT_COOLDOWN_SECONDS})",
+    )
+    p_hc.add_argument(
+        "--crash-window",
+        type=int,
+        default=DEFAULT_CRASH_WINDOW_SECONDS,
+        help=f"Sliding window in seconds for provider crash-loop detection (default: {DEFAULT_CRASH_WINDOW_SECONDS})",
+    )
+    p_hc.add_argument(
+        "--crash-pid-threshold",
+        type=int,
+        default=DEFAULT_CRASH_PID_THRESHOLD,
+        help=f"Distinct PID threshold for Home provider crash-loop detection (default: {DEFAULT_CRASH_PID_THRESHOLD})",
+    )
+    p_hc.add_argument(
+        "--cursor-lag-age",
+        type=int,
+        default=DEFAULT_CURSOR_LAG_AGE_SECONDS,
+        help=f"Minimum ledger-cursor.json staleness age in seconds before lagging alerts (default: {DEFAULT_CURSOR_LAG_AGE_SECONDS})",
+    )
+    p_hc.add_argument(
+        "--cursor-lag-seq",
+        type=int,
+        default=DEFAULT_CURSOR_LAG_SEQ_THRESHOLD,
+        help=f"Sequence lag threshold when corroborated by deferred turns or crash loops (default: {DEFAULT_CURSOR_LAG_SEQ_THRESHOLD})",
+    )
+    p_hc.add_argument(
+        "--deferred-age",
+        type=int,
+        default=DEFAULT_DEFERRED_AGE_SECONDS,
+        help=f"Age threshold in seconds for stuck deferred-provider-turn files (default: {DEFAULT_DEFERRED_AGE_SECONDS})",
+    )
+    p_hc.add_argument(
+        "--all-providers",
+        action="store_true",
+        help="Also scan non-Home world_provider_* interfaces for crash loops and cursor lag",
     )
 
     return parser
@@ -255,7 +324,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command in ("reconcile", "alert-self-test", "binary-snapshot", "verify-bundle", "binary-stage"):
             if args.command == "reconcile":
-                res = guard.reconcile(no_alert=args.no_alert)
+                res = guard.reconcile(
+                    no_alert=args.no_alert,
+                    home=(args.home or default_octopus_home()),
+                )
             elif args.command == "alert-self-test":
                 res = telegram_self_test(default_octopus_home())
             elif args.command == "binary-snapshot":
@@ -367,12 +439,53 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             return 0
 
+        if args.command == "quarantine-poison-pills":
+            if args.deferred_age < 1:
+                raise GuardError("--deferred-age must be >= 1 second")
+            target_home = (args.home or default_octopus_home()).expanduser().resolve()
+            res = quarantine_poison_pills(
+                home=target_home,
+                state_dir=guard.state_dir,
+                apply=args.apply,
+                interfaces=args.interface or None,
+                deferred_age_seconds=args.deferred_age,
+                guard=guard if args.apply else None,
+            )
+            if args.as_json:
+                _print_json(res)
+            else:
+                mode = "DRY-RUN" if res.get("dry_run") else "APPLY"
+                print(f"quarantine-poison-pills [{mode}]: {res.get('reason')}")
+                for item in res.get("quarantined", []):
+                    print(f"  moved {item['source']} -> {item['destination']}")
+                if res.get("dry_run"):
+                    for item in res.get("eligible", []):
+                        print(f"  eligible: {item['interface']} seq={item['seq']} ({item['path']})")
+            return 0 if res.get("ok") else 1
+
         if args.command == "healthcheck":
+            if any(
+                v < 1
+                for v in (
+                    args.crash_window,
+                    args.crash_pid_threshold,
+                    args.cursor_lag_age,
+                    args.cursor_lag_seq,
+                    args.deferred_age,
+                )
+            ):
+                raise GuardError("healthcheck provider thresholds must be >= 1")
             res = guard.healthcheck(
                 home=args.home,
                 no_alert=args.no_alert,
                 fail_threshold=args.fail_threshold,
                 alert_cooldown_sec=args.alert_cooldown,
+                crash_window_seconds=args.crash_window,
+                crash_pid_threshold=args.crash_pid_threshold,
+                cursor_lag_age_seconds=args.cursor_lag_age,
+                cursor_lag_seq_threshold=args.cursor_lag_seq,
+                deferred_age_seconds=args.deferred_age,
+                include_all_providers=args.all_providers,
             )
             if args.as_json:
                 _print_json(res)
@@ -382,6 +495,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"healthcheck: {tag} (consecutive_failures={cf})")
                 if not res.get("ok"):
                     print(f"  failed_gates: {', '.join(res.get('failed_gates', []))}")
+                ph = (res.get("gates") or {}).get("provider_health") or {}
+                for inc in ph.get("incidents") or []:
+                    print(f"  [{inc.get('severity', 'crit').upper()}] {inc.get('kind')} ({inc.get('interface')}): {inc.get('reason')}")
             return 0 if res.get("ok") else 1
 
         parser.error(f"unknown command: {args.command}")

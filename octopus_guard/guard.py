@@ -32,6 +32,14 @@ from .config import (
     utc_now,
 )
 from .gates import check_declarative_json, check_doctor, check_status, run_verify
+from .provider_health import (
+    DEFAULT_CRASH_PID_THRESHOLD,
+    DEFAULT_CRASH_WINDOW_SECONDS,
+    DEFAULT_CURSOR_LAG_AGE_SECONDS,
+    DEFAULT_CURSOR_LAG_SEQ_THRESHOLD,
+    DEFAULT_DEFERRED_AGE_SECONDS,
+    check_provider_health,
+)
 from .snapshot import (
     SnapshotError,
     create_snapshot,
@@ -75,6 +83,7 @@ class OctopusGuard:
         verify_fn: Callable[..., dict[str, Any]] = run_verify,
         doctor_fn: Callable[..., dict[str, Any]] = check_doctor,
         status_fn: Callable[..., dict[str, Any]] = check_status,
+        provider_health_fn: Callable[..., dict[str, Any]] = check_provider_health,
     ) -> None:
         self.state_dir = (state_dir or default_state_dir()).expanduser().resolve()
         self.octopus_bin = resolve_octopus_bin(octopus_bin)
@@ -90,6 +99,7 @@ class OctopusGuard:
         self._verify = verify_fn
         self._doctor = doctor_fn
         self._status = status_fn
+        self._provider_health = provider_health_fn
 
         self.snapshots_dir = self.state_dir / "snapshots"
         self.active_dir = self.state_dir / "active"
@@ -327,7 +337,7 @@ class OctopusGuard:
     def _deadline(tx: dict[str, Any]):
         return parse_iso_utc(tx.get("deadline_at") or tx.get("expires_at"))
 
-    def reconcile(self, no_alert: bool = False) -> dict[str, Any]:
+    def reconcile(self, no_alert: bool = False, home: Path | None = None) -> dict[str, Any]:
         """Repair lost timers and recover expired transactions out of band."""
         with self._locked():
             results = []
@@ -382,7 +392,14 @@ class OctopusGuard:
                 results.append(result)
                 if result["action"] not in ("timer_waiting", "timer_disabled", "timer_dispatched", "paired_watchdog_owned"):
                     self._log_history("reconcile", result)
-            return {"ok": all(r["ok"] for r in results), "transactions": results, "suppressible": suppressible}
+            report: dict[str, Any] = {
+                "ok": all(r["ok"] for r in results),
+                "transactions": results,
+                "suppressible": suppressible,
+            }
+            if home is not None:
+                report["provider_health"] = self._provider_health(home.expanduser().resolve())
+            return report
 
     # ------------------------------------------------------------------
     # verify
@@ -920,6 +937,12 @@ class OctopusGuard:
         no_alert: bool = False,
         fail_threshold: int = DEFAULT_HEALTHCHECK_FAIL_THRESHOLD,
         alert_cooldown_sec: int = DEFAULT_ALERT_COOLDOWN_SECONDS,
+        crash_window_seconds: int = DEFAULT_CRASH_WINDOW_SECONDS,
+        crash_pid_threshold: int = DEFAULT_CRASH_PID_THRESHOLD,
+        cursor_lag_age_seconds: int = DEFAULT_CURSOR_LAG_AGE_SECONDS,
+        cursor_lag_seq_threshold: int = DEFAULT_CURSOR_LAG_SEQ_THRESHOLD,
+        deferred_age_seconds: int = DEFAULT_DEFERRED_AGE_SECONDS,
+        include_all_providers: bool = False,
     ) -> dict[str, Any]:
         target_home = (home or default_octopus_home()).expanduser().resolve()
 
@@ -949,11 +972,21 @@ class OctopusGuard:
                                        timeout=DEFAULT_HEALTHCHECK_STATUS_TIMEOUT)
             unit = self._unit_status(OCTOPUS_SERVICE_UNIT)
             pid_ok = bool(unit.get("active") and (unit.get("main_pid") or 0) > 0)
+            provider_health_gate = self._provider_health(
+                target_home,
+                crash_window_seconds=crash_window_seconds,
+                crash_pid_threshold=crash_pid_threshold,
+                cursor_lag_age_seconds=cursor_lag_age_seconds,
+                cursor_lag_seq_threshold=cursor_lag_seq_threshold,
+                deferred_age_seconds=deferred_age_seconds,
+                include_all_providers=include_all_providers,
+            )
 
             gates = {
                 "service": {"ok": pid_ok, "reason": None if pid_ok else "systemd service or MainPID not active"},
                 "status": status_gate,
                 "reconcile": reconcile,
+                "provider_health": provider_health_gate,
             }
             failed_gates = [name for name, g in gates.items() if not g.get("ok")]
             healthy = not failed_gates
@@ -992,6 +1025,9 @@ class OctopusGuard:
                     if gname == "status":
                         detail = g.get("reason") or g.get("detail") or "not_ready"
                         reasons.append(f"status: {redact_alert(str(detail))[:500]}")
+                    elif gname == "provider_health":
+                        detail = g.get("reason") or "provider health incident"
+                        reasons.append(f"provider_health: {redact_alert(str(detail))[:500]}")
                     else:
                         reasons.append(gname)
                 summary = "; ".join(reasons)
@@ -1055,6 +1091,7 @@ class OctopusGuard:
                     "home": str(target_home),
                     "ok": healthy,
                     "failed_gates": failed_gates,
+                    "provider_incidents": len(provider_health_gate.get("incidents") or []),
                     "consecutive_failures": state["consecutive_failures"],
                     "incident_active": state["incident_active"],
                     "active_txs": active_tx_ids,
