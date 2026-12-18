@@ -52,7 +52,7 @@ def healthy(home, binary):
                                  timeout=10, check=False, env=systemd_env())
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return service.returncode == 0 and check_status(home, octopus_bin=binary, timeout=35)["ok"]
+    return service.returncode == 0 and check_status(home, octopus_bin=binary, timeout=90)["ok"]
 
 
 def stop_native(home, binary, run, timeout):

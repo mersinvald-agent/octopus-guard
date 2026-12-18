@@ -143,7 +143,7 @@ def check_doctor(
 
 
 def check_status(
-    home: Path, octopus_bin: str | None = None, timeout: int = 30, *,
+    home: Path, octopus_bin: str | None = None, timeout: int = 90, *,
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     bin_path = resolve_octopus_bin(octopus_bin)

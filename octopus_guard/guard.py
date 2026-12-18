@@ -59,7 +59,7 @@ from .systemd import (
 from .telegram import redact_alert, send_telegram_alert
 
 
-DEFAULT_HEALTHCHECK_STATUS_TIMEOUT = 35
+DEFAULT_HEALTHCHECK_STATUS_TIMEOUT = 90
 
 class GuardError(RuntimeError):
     """Raised on invalid transaction state or failed guard operation."""
